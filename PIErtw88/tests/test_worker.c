@@ -975,6 +975,13 @@ main(void)
 	assert(hardware_calls == before);
 	assert(driver->ops->set_country(pie,"00") == ENETDOWN);
 	fake_error = receive_error = 0;
+	pie->function->reset(pie->function->reset_arg);
+	pump(pie);
+	assert(pie->faulted && !pie->up);
+	pie->function->generation++;
+	pie->function->reset(pie->function->reset_arg);
+	pump(pie);
+	assert(!pie->faulted && pie->retries == 1 && pie->generation == pie->function->generation);
 	rtw88_pie_delete(pie);
 	assert(allocation_count == 0 && !function.enabled && function.interrupt == NULL && function.reset == NULL);
 	puts("rtw88: asynchronous commands, country races, key wiping, reports, reset bounds and detach tests passed");

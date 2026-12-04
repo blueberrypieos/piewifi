@@ -23,6 +23,7 @@
 #define P_EDCA 0x40
 #define P_RESET 0x80
 #define P_HOST_RESET 0x100
+#define RESET_WAIT_US 2000000
 #define TX_QUEUE_SIZE 64
 #define TX_QUEUE_HIGH 48
 #define TX_QUEUE_LOW 16
@@ -62,6 +63,7 @@ struct rtw88_pie {
 	uint32_t tx_idle[3];
 	uint32_t tx_last[3];
 	unsigned int host_generation;
+	unsigned int fault_generation;
 	bool ready;
 	bool closing;
 	bool desired_up;
@@ -141,7 +143,8 @@ static void
 interrupt(void *arg)
 {
 	struct rtw88_pie *pie = arg;
-	(void)rtw88_irq_mask(&pie->hw, 0);
+	if (pie_sdio_generation(pie->function) == pie->generation)
+		(void)rtw88_irq_mask(&pie->hw, 0);
 	rtw88_os_kick(pie->os);
 }
 
@@ -610,7 +613,7 @@ worker(void *arg)
 	struct pie80211_drv_edca edca[4];
 	struct pie_rtw_reg_channel allowed[PIE80211_DRV_MAXCHAN];
 	struct pie80211_drv_chan channels[PIE80211_DRV_MAXCHAN];
-	unsigned int flags, epoch, at, host_generation;
+	unsigned int flags, epoch, at, host_generation, settle;
 	uint64_t key_epoch, key_generation;
 	uint16_t response_rates = 0;
 	bool desired, closing, state_done = false, key_done = false, start_done = false;
@@ -641,6 +644,11 @@ worker(void *arg)
 	if ((flags & P_COUNTRY) != 0)
 		memcpy(pie->country, country, sizeof(country));
 	rtw88_os_unlock(pie->os);
+	if (pie->faulted && (flags & P_HOST_RESET) != 0 && host_generation != 0 &&
+	    host_generation > pie->fault_generation) {
+		pie->faulted = false;
+		pie->retries = 0;
+	}
 	if (pie->faulted) {
 		wipe(&key, sizeof(key));
 		if ((flags & P_START) != 0 && desired)
@@ -665,8 +673,12 @@ worker(void *arg)
 	if ((flags & P_RESET) != 0) {
 		stage = "card reset";
 		rtw88_os_lock(pie->os);
-		if ((flags & P_HOST_RESET) != 0)
-			pie->last_failure = rtw88_os_now();
+		if ((flags & P_HOST_RESET) != 0) {
+			now = rtw88_os_now();
+			if (now - pie->last_failure >= RECOVERY_WINDOW_NS)
+				pie->retries = 0;
+			pie->last_failure = now;
+		}
 		pie->paused = true;
 		pie->epoch++;
 		rtw88_os_unlock(pie->os);
@@ -679,8 +691,29 @@ worker(void *arg)
 		pie->retries++;
 		if (pie_sdio_generation(pie->function) == pie->generation)
 			error = pie_sdio_reset_card(pie->function);
-		if (error == 0)
-			error = initialize(pie);
+		settle = pie_sdio_generation(pie->function);
+		pie_sdio_release(pie->function);
+		if (error != 0)
+			goto failed;
+		for (at = 0;; at++) {
+			rtw88_os_delay(RESET_WAIT_US);
+			error = pie_sdio_claim(pie->function);
+			if (error != 0)
+				goto failed;
+			if (pie_sdio_generation(pie->function) == settle)
+				break;
+			settle = pie_sdio_generation(pie->function);
+			pie_sdio_release(pie->function);
+			if (at == 2) {
+				error = EAGAIN;
+				goto failed;
+			}
+		}
+		error = initialize(pie);
+		if (error == 0 && !pie->interrupt_registered) {
+			error = pie_sdio_interrupt_register(pie->function, interrupt, pie);
+			pie->interrupt_registered = error == 0;
+		}
 		pie_sdio_release(pie->function);
 		purge_transmit(pie);
 		wipe(&key, sizeof(key));
@@ -892,7 +925,10 @@ failed:
 			(void)pie_sdio_interrupt_unregister(pie->function);
 			pie->interrupt_registered = false;
 		}
+		pie->fault_generation = pie_sdio_generation(pie->function);
 		pie_sdio_release(pie->function);
+	} else if (pie->faulted) {
+		pie->fault_generation = pie_sdio_generation(pie->function);
 	}
 	purge_transmit(pie);
 	rtw88_os_error(stage, pie->hw.failed_register,

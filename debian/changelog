@@ -1,3 +1,15 @@
+piewifi (3) blueberry-pie-os; urgency=medium
+
+  * rtw88 sets the chip up again after every host card reset, as on a
+    wake from a suspend. A reset after a fault, or after a minute with no
+    failure, starts a fresh count of tries.
+  * It waits 2 s after a card reset before it sets the chip up, and waits
+    again if the card was reset during the wait.
+  * Its interrupt handler leaves the chip alone after a card reset until
+    the chip is set up again.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 04 Dec 2026 18:30:00 +0000
+
 piewifi (2) blueberry-pie-os; urgency=medium
 
   * Count accepted output packets and rejected frames.
