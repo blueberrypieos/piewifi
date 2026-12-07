@@ -12,7 +12,7 @@ $(R)/rtw8821c_table.c: $(R)/.stamp ;
 $(REG)/rtw88_regulatory_data.h: regulatory/generate.py regulatory/upstream.json src/wireless-regdb/LICENSE src/wireless-regdb/db.txt
 	mkdir -p $(REG)
 	python3 regulatory/generate.py src/wireless-regdb/db.txt $@
-KEXT_SOCS := rk3566
+KEXT_SOCS := rk3566 h700
 KEXT := PIErtw88
 KEXT_PLIST := PIErtw88/Info.plist
 KEXT_OBJ := $(O)/PIErtw88

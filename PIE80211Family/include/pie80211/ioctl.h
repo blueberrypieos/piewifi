@@ -83,8 +83,10 @@ struct pie80211_status {
 	uint8_t channel;
 	int8_t rssi;
 	struct pie80211_ssid ssid;
+	uint16_t rx_ba_tids;
 	uint32_t problem;
 	struct pie80211_ssid problem_ssid;
+	uint16_t tx_ba_tids;
 };
 
 struct pie80211_country {

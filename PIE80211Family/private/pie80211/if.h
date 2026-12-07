@@ -256,6 +256,7 @@ void pie80211_if_input(struct ifnet *ifp, struct mbuf_list *ml);
 int pie80211_if_enqueue(struct ifnet *ifp, struct mbuf *m);
 void pie80211_if_start(struct ifnet *ifp);
 void pie80211_if_link_state_change(struct ifnet *ifp);
+int pie80211_if_rx_key_valid(struct ifnet *ifp, struct mbuf *m);
 int pie80211_ether_output(struct ifnet *, struct mbuf *, struct sockaddr *, struct rtentry *);
 
 #endif

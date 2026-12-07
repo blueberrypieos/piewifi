@@ -184,6 +184,18 @@
         "sha256": "b9ba37d4b671be4388443aeaf0dac58983172d014f465b6373061347abc30113",
         "selected_license": "BSD-3-Clause",
         "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/realtek/rtw88/sdio.c?id=7d0a66e4bb9081d75c82ec4957c50034cb0ea449"
+      },
+      {
+        "file": "fw.c",
+        "sha256": "dd3630169ed82d6bd9d7534104ef195df7f7121a7673612c990197d11cfc5260",
+        "selected_license": "BSD-3-Clause",
+        "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/realtek/rtw88/fw.c?id=7d0a66e4bb9081d75c82ec4957c50034cb0ea449"
+      },
+      {
+        "file": "main.c",
+        "sha256": "dac162fffcfebe44ae8cbb364bbf95d39497242096097838814e706b219646c8",
+        "selected_license": "BSD-3-Clause",
+        "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireless/realtek/rtw88/main.c?id=7d0a66e4bb9081d75c82ec4957c50034cb0ea449"
       }
     ],
     "rtw88_hw.c": [

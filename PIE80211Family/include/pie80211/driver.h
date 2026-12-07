@@ -13,6 +13,8 @@
  * and none of them after pie80211_drv_detach(). Attach and detach enter
  * the gate themselves. pie80211_drv_tx_done() and pie80211_drv_tx_flow()
  * may also be called by tx and set_country in the family gate.
+ * pie80211_drv_fault() may also be called by start in the family gate.
+ * pie80211_drv_start_is_automatic() is called only by start in that gate.
  *
  * The controller calls pie80211_drv_set_host(), _up(), _down(), _output(),
  * _ioctl() and _tx_stopped() in the gate. pie80211_drv_cmdinfo() gives a
@@ -56,6 +58,10 @@ struct pie80211_drv;
 #define PIE80211_DRV_CAP_SHORT_SLOT	0x0002
 #define PIE80211_DRV_CAP_HT		0x0004
 #define PIE80211_DRV_CAP_MFP		0x0008
+/* usage: TX_AMPDU requires set_ba and hardware BlockAck retries. */
+#define PIE80211_DRV_CAP_TX_AMPDU		0x0010
+/* usage: retain TX_LEAVE through stop and bound its transmission attempt. */
+#define PIE80211_DRV_CAP_TX_LEAVE		0x0020
 
 struct pie80211_drv_chan {
 	uint16_t freq;
@@ -120,12 +126,28 @@ struct pie80211_drv_edca {
 #define PIE80211_DRV_TX_STATUS		0x0002
 #define PIE80211_DRV_TX_HW_KEY		0x0004
 #define PIE80211_DRV_TX_MGMT		0x0008
+#define PIE80211_DRV_TX_AMPDU		0x0010
+#define PIE80211_DRV_TX_LEAVE		0x0020
+
+/* usage: tag aggregated frames with the generation supplied to set_ba. */
+struct pie80211_drv_ba {
+	uint32_t generation;
+	uint16_t ssn;
+	uint16_t winsize;
+	uint8_t tid;
+};
 
 struct pie80211_drv_tx {
 	uint32_t flags;
-	uint32_t cookie;
+	/* usage: TX_AMPDU uses ba_generation and cannot request TX_STATUS. */
+	union {
+		uint32_t cookie;
+		uint32_t ba_generation;
+	};
 	uint8_t ac;
 	uint8_t tid;
+	uint8_t ampdu_params;
+	uint8_t ba_window;
 };
 
 #define PIE80211_DRV_RX_DECRYPTED	0x0001
@@ -148,6 +170,8 @@ struct pie80211_drv_ops {
 	void (*set_edca)(void *softc, const struct pie80211_drv_edca edca[4]);
 	int (*tx)(void *softc, struct pie80211_mbuf *m, const struct pie80211_drv_tx *tx);
 	int (*set_country)(void *softc, const char code[2]);
+	/* usage: winsize zero stops this TID. Queue the change without sleeping. */
+	void (*set_ba)(void *softc, const struct pie80211_drv_ba *ba);
 };
 
 struct pie80211_drv *pie80211_drv_attach(const struct pie80211_drv_desc *desc,
@@ -164,7 +188,15 @@ void pie80211_drv_key_done_generation(struct pie80211_drv *d, uint64_t generatio
 void pie80211_drv_input(struct pie80211_drv *d, struct pie80211_mbuf *m,
     const struct pie80211_drv_rx *rx);
 void pie80211_drv_tx_done(struct pie80211_drv *d, uint32_t cookie, int acked);
+#define PIE80211_DRV_RATE_MCS 0x80
+#define PIE80211_DRV_RATE_SGI 0x40
+/* usage: rate is in 500 kb/s units, or HT20 MCS 0-7 with RATE_MCS and optional RATE_SGI. */
+void pie80211_drv_tx_rate(struct pie80211_drv *d, const uint8_t bssid[6], uint8_t rate);
 void pie80211_drv_lost(struct pie80211_drv *d);
+/* usage: report a terminal fault. Clear the report before retrying start. */
+void pie80211_drv_fault(struct pie80211_drv *d, int faulted);
+/* usage: an automatic start must leave a terminal fault latched. */
+int pie80211_drv_start_is_automatic(struct pie80211_drv *d);
 void pie80211_drv_restart(struct pie80211_drv *d);
 void pie80211_drv_tx_flow(struct pie80211_drv *d, int full);
 

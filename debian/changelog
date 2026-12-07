@@ -1,3 +1,30 @@
+piewifi (4) blueberry-pie-os; urgency=medium
+
+  * rtw88 sets the chip up again after a host card reset only while the
+    interface is up. A host card reset no longer clears a fault.
+  * PIErtw88 is built for the h700 kernel too, for the RG40XX H.
+  * PIErtw88 lets the firmware choose the data rate and fall back, from
+    the access point's rates. pie-wifi status shows the rate in use.
+  * PIErtw88 uses HT20 with one stream, MCS 0 to 7 and short guard
+    interval when both sides support it.
+  * PIErtw88 sends A-MPDU aggregates and receives with block ack, through
+    net80211's block ack sessions. pie-wifi status lists the sessions.
+  * net80211 uses the peer's block ack window and timeout from its ADDBA
+    response, and refuses delayed block ack.
+  * PIErtw88 reads a received frame in one SDIO command, and reads the
+    TX free page counts only when it needs more space.
+  * On interface down, the station sends a disassociation before the
+    driver stops, so the access point drops the old association.
+  * PIErtw88 gives up a bus claim the host refuses at shutdown, so a
+    restart with WiFi up completes.
+  * PIErtw88 resets the card when transmission stops making progress, or
+    when a queue takes more than 4 s to drain, and the interface joins
+    again.
+  * After PIErtw88 gives up on a card that keeps failing, an interface
+    down and up tries it once more.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 07 Dec 2026 19:00:00 +0000
+
 piewifi (3) blueberry-pie-os; urgency=medium
 
   * rtw88 sets the chip up again after every host card reset, as on a

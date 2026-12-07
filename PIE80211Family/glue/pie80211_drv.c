@@ -24,6 +24,7 @@ struct pie80211_drv {
 	void *d_softc;
 	struct pie80211_drv_host d_host;
 	int (*d_newstate)(struct ieee80211com *, enum ieee80211_state, int);
+	void (*d_node_copy)(struct ieee80211com *, struct ieee80211_node *, const struct ieee80211_node *);
 	int (*d_set_key)(struct ieee80211com *, struct ieee80211_node *, struct ieee80211_key *);
 	enum ieee80211_state d_nstate;
 	int d_narg;
@@ -41,6 +42,17 @@ struct pie80211_drv {
 	uint8_t d_problem_len;
 	uint32_t d_tx_cookie;
 	int d_tx_full;
+	uint8_t d_tx_rate;
+	uint8_t d_tx_rate_bssid[IEEE80211_ADDR_LEN];
+	uint32_t d_rate_kbps;
+	int d_ht;
+	int d_leave_cap;
+	int d_leaving;
+	int d_no_leave;
+	int d_faulted;
+	uint16_t d_rx_ba_tids;
+	uint32_t d_ba_generation;
+	uint32_t d_tx_ba_generation[IEEE80211_NUM_TID];
 	u_int d_eapol_lost;
 	uint64_t d_port_deadline;
 	struct timeout d_scan_to;
@@ -53,19 +65,23 @@ struct pie80211_drv {
 	struct task d_rejoin_task;
 	int d_rejoining;
 	struct task d_restart_task;
+	struct task d_fault_task;
 	struct task d_refuse_task;
 	struct task d_txst_task;
 	struct task d_txwake_task;
+	struct task d_rate_task;
 };
 
 void ieee80211_setbasicrates(struct ieee80211com *);
 
 static void drv_if_input(struct ifnet *, struct mbuf_list *);
 static void drv_if_link(struct ifnet *);
+static int drv_rx_key_valid(struct ifnet *, struct mbuf *);
 
 static const struct pie80211_ifops drv_ifops = {
 	.input = drv_if_input,
 	.link_state = drv_if_link,
+	.rx_key_valid = drv_rx_key_valid,
 };
 
 static int
@@ -120,6 +136,7 @@ drv_fill_state(struct pie80211_drv *d, struct pie80211_drv_state *st)
 {
 	struct ieee80211com *ic = &d->d_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
+	u_int i;
 
 	memset(st, 0, sizeof(*st));
 	st->state = drv_state_of(d->d_nstate);
@@ -142,6 +159,13 @@ drv_fill_state(struct pie80211_drv *d, struct pie80211_drv_state *st)
 		st->erp |= PIE80211_DRV_ERP_PROTECTION;
 	st->nrates = (uint8_t)MIN(ni->ni_rates.rs_nrates, PIE80211_DRV_MAXRATES);
 	memcpy(st->rates, ni->ni_rates.rs_rates, st->nrates);
+	if (d->d_ht && ISSET(ni->ni_flags, IEEE80211_NODE_HT)) {
+		st->ht = 1;
+		st->ht_cap = ni->ni_htcaps;
+		st->ht_ampdu = ni->ni_ampdu_param;
+		for (i = 0; i < sizeof(st->ht_mcs); i++)
+			st->ht_mcs[i] = ni->ni_rxmcs[i] & ic->ic_sup_mcs[i];
+	}
 }
 
 static void
@@ -152,6 +176,10 @@ drv_state_send(struct pie80211_drv *d)
 	drv_fill_state(d, &st);
 	d->d_state_busy = 1;
 	d->d_state_again = 0;
+	pie80211_lock();
+	d->d_tx_rate = 0;
+	pie80211_unlock();
+	d->d_rate_kbps = 0;
 	d->d_ops->set_state(d->d_softc, &st);
 }
 
@@ -222,6 +250,104 @@ drv_check_handshake(struct pie80211_drv *d, struct ieee80211com *ic, enum ieee80
 }
 
 static int
+drv_ampdu_rx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+{
+	struct pie80211_drv *d = (struct pie80211_drv *)ic;
+
+	if (ni != ic->ic_bss || ic->ic_state != IEEE80211_S_RUN || d->d_nstate != IEEE80211_S_RUN)
+		return EOPNOTSUPP;
+	if (!ISSET(d->d_rx_ba_tids, 1U << tid)) {
+		SET(d->d_rx_ba_tids, 1U << tid);
+		printf("%.15s: RX BA start tid=%u win=%u\n", ic->ic_if.if_xname,
+		    tid, ni->ni_rx_ba[tid].ba_winsize);
+	}
+	return 0;
+}
+
+static void
+drv_ampdu_rx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+{
+	struct pie80211_drv *d = (struct pie80211_drv *)ic;
+
+	if (ni == ic->ic_bss && ISSET(d->d_rx_ba_tids, 1U << tid)) {
+		CLR(d->d_rx_ba_tids, 1U << tid);
+		printf("%.15s: RX BA stop tid=%u win=%u\n", ic->ic_if.if_xname,
+		    tid, ni->ni_rx_ba[tid].ba_winsize);
+	}
+}
+
+static int
+drv_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+{
+	struct pie80211_drv *d = (struct pie80211_drv *)ic;
+	struct pie80211_drv_ba event;
+	struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
+
+	if (ni != ic->ic_bss || ic->ic_state != IEEE80211_S_RUN || d->d_nstate != IEEE80211_S_RUN)
+		return EOPNOTSUPP;
+	if (d->d_tx_ba_generation[tid] != 0)
+		return EALREADY;
+	memset(&event, 0, sizeof(event));
+	if (++d->d_ba_generation == 0)
+		d->d_ba_generation++;
+	event.generation = d->d_ba_generation;
+	event.tid = tid;
+	event.ssn = ba->ba_winstart;
+	event.winsize = ba->ba_winsize;
+	d->d_tx_ba_generation[tid] = event.generation;
+	d->d_ops->set_ba(d->d_softc, &event);
+	printf("%.15s: TX BA start tid=%u win=%u\n", ic->ic_if.if_xname, tid, event.winsize);
+	return 0;
+}
+
+static void
+drv_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+{
+	struct pie80211_drv *d = (struct pie80211_drv *)ic;
+	struct pie80211_drv_ba event;
+
+	if (ni != ic->ic_bss || d->d_tx_ba_generation[tid] == 0)
+		return;
+	memset(&event, 0, sizeof(event));
+	event.tid = tid;
+	event.generation = d->d_tx_ba_generation[tid];
+	d->d_tx_ba_generation[tid] = 0;
+	d->d_ops->set_ba(d->d_softc, &event);
+	printf("%.15s: TX BA stop tid=%u win=%u\n", ic->ic_if.if_xname,
+	    tid, ni->ni_tx_ba[tid].ba_winsize);
+}
+
+static void
+drv_ba_clear(struct pie80211_drv *d)
+{
+	struct ieee80211com *ic = &d->d_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	int tid;
+
+	if (ni == NULL)
+		return;
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+		if (timeout_initialized(&ni->ni_addba_req_to[tid]))
+			timeout_del(&ni->ni_addba_req_to[tid]);
+		if (ni->ni_tx_ba[tid].ba_state != IEEE80211_BA_INIT ||
+		    d->d_tx_ba_generation[tid] != 0)
+			ieee80211_delba_request(ic, ni, 0, 1, tid);
+		if (ni->ni_rx_ba[tid].ba_state != IEEE80211_BA_INIT)
+			ieee80211_delba_request(ic, ni, 0, 0, tid);
+	}
+}
+
+static void
+drv_node_copy(struct ieee80211com *ic, struct ieee80211_node *dst, const struct ieee80211_node *src)
+{
+	struct pie80211_drv *d = (struct pie80211_drv *)ic;
+
+	if (dst == ic->ic_bss)
+		drv_ba_clear(d);
+	d->d_node_copy(ic, dst, src);
+}
+
+static int
 drv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct pie80211_drv *d = (struct pie80211_drv *)ic;
@@ -231,6 +357,8 @@ drv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	timeout_del(&d->d_scan_to);
 	if (nstate != IEEE80211_S_RUN)
 		d->d_port_deadline = 0;
+	if (nstate != IEEE80211_S_RUN)
+		drv_ba_clear(d);
 	if (ic->ic_state == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN)
 		drv_drop_hwkey(d);
 	if (nstate == IEEE80211_S_SCAN)
@@ -245,6 +373,59 @@ drv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	}
 	drv_state_send(d);
 	return 0;
+}
+
+static void
+drv_rate_task(void *arg)
+{
+	struct pie80211_drv *d = arg;
+	struct ieee80211com *ic = &d->d_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct ifnet *ifp = &ic->ic_if;
+	uint8_t rate, bssid[IEEE80211_ADDR_LEN];
+	u_int i;
+	uint64_t baudrate;
+	static const uint32_t ht20_kbps[2][8] = {
+		{6500,13000,19500,26000,39000,52000,58500,65000},
+		{7200,14400,21700,28900,43300,57800,65000,72200}
+	};
+
+	if (d->d_state_busy)
+		return;
+	pie80211_lock();
+	rate = d->d_tx_rate;
+	memcpy(bssid, d->d_tx_rate_bssid, sizeof(bssid));
+	d->d_tx_rate = 0;
+	pie80211_unlock();
+	if (rate == 0 || !ISSET(ifp->if_flags, IFF_RUNNING) ||
+	    ic->ic_state != IEEE80211_S_RUN || d->d_nstate != IEEE80211_S_RUN ||
+	    ni == NULL || memcmp(bssid, ni->ni_bssid, sizeof(bssid)) != 0)
+		return;
+	if (ISSET(rate, PIE80211_DRV_RATE_MCS)) {
+		i = rate & ~(PIE80211_DRV_RATE_MCS | PIE80211_DRV_RATE_SGI);
+		if (i >= 8 || !d->d_ht ||
+		    !ISSET(ni->ni_flags, IEEE80211_NODE_HT) ||
+		    !isset(ic->ic_sup_mcs, i) || !isset(ni->ni_rxmcs, i) ||
+		    (ISSET(rate, PIE80211_DRV_RATE_SGI) &&
+		    !ISSET(ni->ni_flags, IEEE80211_NODE_HT_SGI20)))
+			return;
+		ni->ni_txmcs = i;
+		baudrate = (uint64_t)ht20_kbps[ISSET(rate, PIE80211_DRV_RATE_SGI) != 0][i] * 1000;
+	} else {
+		for (i = 0; i < ni->ni_rates.rs_nrates; i++)
+			if ((ni->ni_rates.rs_rates[i] & IEEE80211_RATE_VAL) == rate)
+				break;
+		if (i == ni->ni_rates.rs_nrates)
+			return;
+		ni->ni_txrate = i;
+		baudrate = (uint64_t)rate * 500000;
+	}
+	d->d_rate_kbps = (uint32_t)(baudrate / 1000);
+	if (ifp->if_baudrate != baudrate) {
+		ifp->if_baudrate = baudrate;
+		if (ifp->if_link_state == LINK_STATE_UP && d->d_host.link != NULL)
+			d->d_host.link(d->d_host.ctx, 1, baudrate);
+	}
 }
 
 static void
@@ -273,6 +454,7 @@ drv_state_task(void *arg)
 	if (ic->ic_state == IEEE80211_S_RUN && d->d_problem != PIE80211_PROBLEM_NONE &&
 	    !ISSET(ic->ic_flags, IEEE80211_F_RSNON))
 		drv_problem(d, PIE80211_PROBLEM_NONE, NULL);
+	drv_rate_task(d);
 }
 
 static void
@@ -474,13 +656,15 @@ drv_tx_one(struct pie80211_drv *d, struct mbuf *m, struct ieee80211_node *ni)
 	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 	struct pie80211_drv_tx tx;
 	struct ieee80211_key *k;
-	int tid = 0;
+	int error, tid = 0;
 
 	memset(&tx, 0, sizeof(tx));
 	if (IEEE80211_IS_MULTICAST(wh->i_addr1))
 		tx.flags |= PIE80211_DRV_TX_NO_ACK;
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT)
 		tx.flags |= PIE80211_DRV_TX_MGMT;
+	if (d->d_leaving && wh->i_fc[0] == IEEE80211_FC0_SUBTYPE_DISASSOC)
+		tx.flags |= PIE80211_DRV_TX_LEAVE;
 	if (ieee80211_has_qos(wh))
 		tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
 	tx.tid = (uint8_t)tid;
@@ -491,6 +675,17 @@ drv_tx_one(struct pie80211_drv *d, struct mbuf *m, struct ieee80211_node *ni)
 			d->d_tx_cookie = 1;
 		tx.cookie = d->d_tx_cookie;
 		tx.flags |= PIE80211_DRV_TX_STATUS;
+	}
+	if (ni == ic->ic_bss && ISSET(ic->ic_caps, IEEE80211_C_TX_AMPDU) &&
+	    wh->i_fc[0] == (IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS) &&
+	    !ISSET(tx.flags, PIE80211_DRV_TX_NO_ACK | PIE80211_DRV_TX_STATUS) &&
+	    (ieee80211_get_qos(wh) & IEEE80211_QOS_ACK_POLICY_MASK) == IEEE80211_QOS_ACK_POLICY_NORMAL &&
+	    ni->ni_tx_ba[tid].ba_state == IEEE80211_BA_AGREED && d->d_tx_ba_generation[tid] != 0 &&
+	    ni->ni_tx_ba[tid].ba_winsize >= 4) {
+		tx.flags |= PIE80211_DRV_TX_AMPDU;
+		tx.ampdu_params = ni->ni_ampdu_param & (IEEE80211_AMPDU_PARAM_LE | IEEE80211_AMPDU_PARAM_SS);
+		tx.ba_window = ni->ni_tx_ba[tid].ba_winsize;
+		tx.ba_generation = d->d_tx_ba_generation[tid];
 	}
 	if (ISSET(wh->i_fc[1], IEEE80211_FC1_PROTECTED)) {
 		k = ieee80211_get_txkey(ic, wh, ni);
@@ -506,7 +701,11 @@ drv_tx_one(struct pie80211_drv *d, struct mbuf *m, struct ieee80211_node *ni)
 			return EIO;
 		}
 	}
-	return d->d_ops->tx(d->d_softc, m, &tx);
+	error = d->d_ops->tx(d->d_softc, m, &tx);
+	if (error == 0 && ISSET(tx.flags, PIE80211_DRV_TX_AMPDU) &&
+	    ni->ni_tx_ba[tid].ba_timeout_val != 0)
+		timeout_add_usec(&ni->ni_tx_ba[tid].ba_to, ni->ni_tx_ba[tid].ba_timeout_val);
+	return error;
 }
 
 static void
@@ -524,6 +723,8 @@ drv_start(struct ifnet *ifp)
 		if (m != NULL) {
 			ni = m->m_pkthdr.ph_cookie;
 		} else {
+			if (d->d_leaving)
+				break;
 			if (ic->ic_state != IEEE80211_S_RUN ||
 			    ISSET(ic->ic_xflags, IEEE80211_F_TX_MGMT_ONLY))
 				break;
@@ -543,6 +744,16 @@ drv_start(struct ifnet *ifp)
 	}
 }
 
+static int
+drv_rx_key_valid(struct ifnet *ifp, struct mbuf *m)
+{
+	struct pie80211_drv *d = ifp->if_pie_arg;
+
+	return !ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_KEY_GENERATION) ||
+	    (m->m_pkthdr.ph_key_generation != 0 &&
+	    m->m_pkthdr.ph_key_generation == d->d_key_generation);
+}
+
 static void
 drv_rx_one(struct pie80211_drv *d, struct mbuf *m, struct mbuf_list *ml)
 {
@@ -554,9 +765,7 @@ drv_rx_one(struct pie80211_drv *d, struct mbuf *m, struct mbuf_list *ml)
 	int rssi, hdrlen;
 
 	if (ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_DECRYPTED) &&
-	    ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_KEY_GENERATION) &&
-	    (m->m_pkthdr.ph_key_generation == 0 ||
-	    m->m_pkthdr.ph_key_generation != d->d_key_generation)) {
+	    !drv_rx_key_valid(&ic->ic_if, m)) {
 		ic->ic_stats.is_rx_wepfail++;
 		m_freem(m);
 		return;
@@ -717,9 +926,23 @@ static void
 drv_restart_task(void *arg)
 {
 	struct pie80211_drv *d = arg;
+	int no_leave = d->d_no_leave;
 
+	d->d_no_leave = 1;
 	if (d->d_host.restart != NULL)
 		d->d_host.restart(d->d_host.ctx);
+	d->d_no_leave = no_leave;
+}
+
+static void
+drv_fault_task(void *arg)
+{
+	struct pie80211_drv *d = arg;
+	int no_leave = d->d_no_leave;
+
+	d->d_no_leave = 1;
+	pie80211_drv_down(d);
+	d->d_no_leave = no_leave;
 }
 
 static int
@@ -797,6 +1020,7 @@ drv_fm_detach(struct pie80211_drv *d)
 	drv_fm_down(d);
 	task_del(systq, &d->d_rejoin_task);
 	task_del(systq, &d->d_restart_task);
+	task_del(systq, &d->d_fault_task);
 	task_del(systq, &d->d_refuse_task);
 	d->d_icp->ic_newstate = d->d_newstate;
 	d->d_icp->ic_set_key = d->d_set_key;
@@ -831,6 +1055,7 @@ drv_attach_ic_gated(void *arg)
 	timeout_set(&d->d_fm_wd_to, drv_fm_watchdog, d);
 	task_set(&d->d_rejoin_task, drv_rejoin_task, d);
 	task_set(&d->d_restart_task, drv_restart_task, d);
+	task_set(&d->d_fault_task, drv_fault_task, d);
 	task_set(&d->d_refuse_task, drv_refuse_task, d);
 	ifp->if_pie = &drv_ifops;
 	ifp->if_pie_arg = d;
@@ -880,6 +1105,9 @@ drv_attach_gated(void *arg)
 	if (ISSET(desc->caps, PIE80211_DRV_CAP_MFP) || desc->nchan == 0 ||
 	    desc->nchan > PIE80211_DRV_MAXCHAN)
 		return;
+	if (ISSET(desc->caps, PIE80211_DRV_CAP_TX_AMPDU) &&
+	    (!ISSET(desc->caps, PIE80211_DRV_CAP_HT) || a->ops->set_ba == NULL))
+		return;
 	d = malloc(sizeof(*d), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (d == NULL) {
 		a->error = ENOMEM;
@@ -887,6 +1115,7 @@ drv_attach_gated(void *arg)
 	}
 	ic = &d->d_ic;
 	d->d_icp = ic;
+	d->d_leave_cap = ISSET(desc->caps, PIE80211_DRV_CAP_TX_LEAVE);
 	ifp = &ic->ic_if;
 	strlcpy(ifp->if_xname, "wlan0", sizeof(ifp->if_xname));
 	ifp->if_softc = d;
@@ -900,6 +1129,20 @@ drv_attach_gated(void *arg)
 		SET(ic->ic_caps, IEEE80211_C_SHPREAMBLE);
 	if (ISSET(desc->caps, PIE80211_DRV_CAP_SHORT_SLOT))
 		SET(ic->ic_caps, IEEE80211_C_SHSLOT);
+	if (ISSET(desc->caps, PIE80211_DRV_CAP_HT)) {
+		d->d_ht = 1;
+		ic->ic_htcaps = desc->ht_cap;
+		ic->ic_ampdu_params = desc->ht_ampdu;
+		memcpy(ic->ic_sup_mcs, desc->ht_mcs, sizeof(ic->ic_sup_mcs));
+		ic->ic_tx_mcs_set = IEEE80211_TX_MCS_SET_DEFINED;
+		ic->ic_ampdu_rx_start = drv_ampdu_rx_start;
+		ic->ic_ampdu_rx_stop = drv_ampdu_rx_stop;
+	}
+	if (ISSET(desc->caps, PIE80211_DRV_CAP_TX_AMPDU)) {
+		SET(ic->ic_caps, IEEE80211_C_TX_AMPDU);
+		ic->ic_ampdu_tx_start = drv_ampdu_tx_start;
+		ic->ic_ampdu_tx_stop = drv_ampdu_tx_stop;
+	}
 	ic->ic_max_rssi = PIE80211_RSSI_OFFSET;
 	memcpy(ic->ic_myaddr, desc->addr, sizeof(ic->ic_myaddr));
 	for (i = 0; i < desc->nchan; i++) {
@@ -917,6 +1160,8 @@ drv_attach_gated(void *arg)
 		}
 		if (ISSET(c->flags, PIE80211_DRV_CHAN_PASSIVE))
 			SET(ic->ic_channels[chan].ic_flags, IEEE80211_CHAN_PASSIVE);
+		if (d->d_ht)
+			SET(ic->ic_channels[chan].ic_flags, IEEE80211_CHAN_HT);
 	}
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
@@ -925,6 +1170,10 @@ drv_attach_gated(void *arg)
 	if_attach(ifp);
 	ieee80211_ifattach(ifp);
 	d->d_newstate = ic->ic_newstate;
+	if (d->d_ht) {
+		d->d_node_copy = ic->ic_node_copy;
+		ic->ic_node_copy = drv_node_copy;
+	}
 	ic->ic_newstate = drv_newstate;
 	ic->ic_set_key = drv_set_key;
 	ic->ic_delete_key = drv_delete_key;
@@ -941,9 +1190,11 @@ drv_attach_gated(void *arg)
 	task_set(&d->d_lost_task, drv_lost_task, d);
 	task_set(&d->d_rejoin_task, drv_rejoin_task, d);
 	task_set(&d->d_restart_task, drv_restart_task, d);
+	task_set(&d->d_fault_task, drv_fault_task, d);
 	task_set(&d->d_refuse_task, drv_refuse_task, d);
 	task_set(&d->d_txst_task, drv_txst_task, d);
 	task_set(&d->d_txwake_task, drv_txwake_task, d);
+	task_set(&d->d_rate_task, drv_rate_task, d);
 	a->d = d;
 	a->error = 0;
 }
@@ -977,9 +1228,11 @@ drv_detach_gated(void *arg)
 	task_del(systq, &d->d_lost_task);
 	task_del(systq, &d->d_rejoin_task);
 	task_del(systq, &d->d_restart_task);
+	task_del(systq, &d->d_fault_task);
 	task_del(systq, &d->d_refuse_task);
 	task_del(systq, &d->d_txst_task);
 	task_del(systq, &d->d_txwake_task);
+	task_del(systq, &d->d_rate_task);
 	ieee80211_ifdetach(ifp);
 	if_detach(ifp);
 	free(d, M_DEVBUF, sizeof(*d));
@@ -1037,11 +1290,13 @@ drv_channels_gated(void *arg)
 	task_del(systq, &d->d_start_task);
 	task_del(systq, &d->d_rejoin_task);
 	task_del(systq, &d->d_restart_task);
+	task_del(systq, &d->d_fault_task);
 	task_del(systq, &d->d_lost_task);
 	task_del(systq, &d->d_refuse_task);
 	task_del(systq, &d->d_key_task);
 	task_del(systq, &d->d_txst_task);
 	task_del(systq, &d->d_txwake_task);
+	task_del(systq, &d->d_rate_task);
 	pie80211_lock();
 	d->d_eapol_lost = 0;
 	pie80211_unlock();
@@ -1061,6 +1316,8 @@ drv_channels_gated(void *arg)
 		channel = ieee80211_mhz2ieee(c->freq, flags);
 		ic->ic_channels[channel].ic_freq = c->freq;
 		ic->ic_channels[channel].ic_flags = flags;
+		if (d->d_ht)
+			SET(ic->ic_channels[channel].ic_flags, IEEE80211_CHAN_HT);
 		if (ISSET(c->flags, PIE80211_DRV_CHAN_PASSIVE))
 			SET(ic->ic_channels[channel].ic_flags, IEEE80211_CHAN_PASSIVE);
 	}
@@ -1099,11 +1356,17 @@ int
 pie80211_drv_up(struct pie80211_drv *d)
 {
 	struct ifnet *ifp = &d->d_ic.ic_if;
+	int faulted;
 
 	if (d->d_fmops != NULL)
 		return drv_fm_up(d);
 	if (ISSET(ifp->if_flags, IFF_UP))
 		return 0;
+	pie80211_lock();
+	faulted = d->d_no_leave && d->d_faulted;
+	pie80211_unlock();
+	if (faulted)
+		return ENXIO;
 	SET(ifp->if_flags, IFF_UP);
 	d->d_start_error = 0;
 	d->d_ops->start(d->d_softc);
@@ -1116,11 +1379,23 @@ pie80211_drv_down(struct pie80211_drv *d)
 	struct ieee80211com *ic = &d->d_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	int running = ISSET(ifp->if_flags, IFF_RUNNING);
+	int stopped = 0;
 
+	task_del(systq, &d->d_fault_task);
 	if (d->d_fmops != NULL) {
 		drv_fm_down(d);
 		return;
 	}
+	if (ISSET(ifp->if_flags, IFF_UP) && running && ic->ic_state == IEEE80211_S_RUN &&
+	    ic->ic_opmode == IEEE80211_M_STA && d->d_leave_cap && !d->d_no_leave) {
+		d->d_leaving = 1;
+		IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DISASSOC,
+		    IEEE80211_REASON_ASSOC_LEAVE);
+		d->d_leaving = 0;
+		d->d_ops->stop(d->d_softc);
+		stopped = 1;
+	}
+	drv_ba_clear(d);
 	d->d_port_deadline = 0;
 	if (!ISSET(ifp->if_flags, IFF_UP))
 		return;
@@ -1132,10 +1407,14 @@ pie80211_drv_down(struct pie80211_drv *d)
 	if (running && ic->ic_state != IEEE80211_S_INIT)
 		(void)d->d_newstate(ic, IEEE80211_S_INIT, -1);
 	pie80211_lock();
+	d->d_tx_rate = 0;
 	pie80211_ml_purge(&d->d_rxq);
 	pie80211_unlock();
 	pie80211_ml_purge(&ifp->if_snd.q_pkts);
-	d->d_ops->stop(d->d_softc);
+	d->d_rate_kbps = 0;
+	if (!stopped)
+		d->d_ops->stop(d->d_softc);
+	task_del(systq, &d->d_fault_task);
 }
 
 int
@@ -1213,6 +1492,8 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 			st->rssi = rssi;
 			st->rate_kbps = rate;
 		}
+		if (d->d_fmops == NULL && st->state == PIE80211_STATE_RUN && d->d_rate_kbps != 0)
+			st->rate_kbps = d->d_rate_kbps;
 		st->problem = d->d_problem;
 		st->problem_ssid.len = d->d_problem_len;
 		memcpy(st->problem_ssid.bytes, d->d_problem_ssid, d->d_problem_len);
@@ -1297,6 +1578,18 @@ pie80211_drv_tx_done(struct pie80211_drv *d, uint32_t cookie, int acked)
 }
 
 void
+pie80211_drv_tx_rate(struct pie80211_drv *d, const uint8_t bssid[6], uint8_t rate)
+{
+	if (d->d_fmops != NULL)
+		return;
+	pie80211_lock();
+	d->d_tx_rate = rate;
+	memcpy(d->d_tx_rate_bssid, bssid, sizeof(d->d_tx_rate_bssid));
+	pie80211_unlock();
+	task_add(systq, &d->d_rate_task);
+}
+
+void
 pie80211_drv_tx_flow(struct pie80211_drv *d, int full)
 {
 	int wake;
@@ -1330,6 +1623,25 @@ void
 pie80211_drv_restart(struct pie80211_drv *d)
 {
 	task_add(systq, &d->d_restart_task);
+}
+
+void
+pie80211_drv_fault(struct pie80211_drv *d, int faulted)
+{
+	pie80211_lock();
+	d->d_faulted = faulted != 0;
+	pie80211_unlock();
+	if (faulted) {
+		task_del(systq, &d->d_restart_task);
+		task_add(systq, &d->d_fault_task);
+	} else
+		task_del(systq, &d->d_fault_task);
+}
+
+int
+pie80211_drv_start_is_automatic(struct pie80211_drv *d)
+{
+	return d->d_no_leave != 0;
 }
 
 void

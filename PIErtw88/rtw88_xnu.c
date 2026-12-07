@@ -203,3 +203,30 @@ rtw88_os_error(const char *stage, uint32_t address, int error, int retry)
 	else
 		IOLog("RTW88SDIO: %s failed: %d, recovery %d of 3\n", stage, error, retry);
 }
+
+void
+rtw88_os_stop_error(const char *stage, uint32_t address, int error)
+{
+	if (address != 0)
+		IOLog("RTW88SDIO: %s failed at 0x%08x: %d, reset at next start\n", stage, address, error);
+	else
+		IOLog("RTW88SDIO: %s failed: %d, reset at next start\n", stage, error);
+}
+
+void
+rtw88_os_fault(const char *stage, int error)
+{
+	IOLog("RTW88SDIO: %s failed: %d, interface down/up to retry\n", stage, error);
+}
+
+void
+rtw88_os_recovered(void)
+{
+	IOLog("RTW88SDIO: recovered after interface down/up\n");
+}
+
+void
+rtw88_os_drain_deferred(void)
+{
+	IOLog("RTW88SDIO: transmit drain deferred\n");
+}

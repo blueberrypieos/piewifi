@@ -133,6 +133,8 @@ License: LicenseRef-BSD-3-Clause-author and LicenseRef-BSD-3-Clause-author-contr
 Files: debian/build/obj/patched/sys/net80211/ieee80211_input.c
  debian/build/obj/patched/sys/net80211/ieee80211_output.c
  patches/0002-net80211-hwdecrypt-leak.patch
+ patches/0004-net80211-block-ack-parameters.patch
+ patches/0005-net80211-rx-key-generation.patch
 Copyright: 2007-2009 Damien Bergamini
  2002-2003 Sam Leffler, Errno Consulting
  2001 Atsushi Onoe

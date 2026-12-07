@@ -12,6 +12,17 @@
 #define RTW88_BIT(n) (UINT32_C(1) << (n))
 #define RTW88_TXDESC 48
 #define RTW88_RXDESC 24
+#define RTW88_H2C_COMMAND 8
+#define RTW88_RATEID_BGN20_1SS 3
+#define RTW88_RATEID_GN_1SS 5
+#define RTW88_RATEID_BG 6
+#define RTW88_RATEID_G 7
+#define RTW88_RATEID_B 8
+#define RTW88_RATE_MCS0 12
+#define RTW88_RATE_MCS7 19
+#define RTW88_HT_CAP_SGI20 0x0020
+#define RTW88_HT_CAP_SMPS_DISABLED 0x000c
+#define RTW88_HT_AMPDU 0x13
 #define RTW88_MAX_FRAME 4096
 #define RTW88_RX_BUFFER 16384
 #define RTW88_EFUSE_SIZE 512
@@ -61,6 +72,8 @@ struct rtw88_hw {
 	bool rx_was_enabled;
 	bool tx_paused;
 	uint16_t tx_used[6];
+	uint32_t tx_free[3];
+	bool tx_free_valid;
 	uint8_t cut;
 	uint8_t rfe;
 	uint8_t package;
@@ -74,6 +87,7 @@ struct rtw88_hw {
 	uint8_t country[2];
 	uint16_t freq;
 	uint16_t h2c_seq;
+	uint8_t h2c_box;
 	uint32_t ch_param[3];
 	uint8_t scratch[RTW88_RX_BUFFER];
 };
@@ -104,15 +118,20 @@ struct rtw88_rx_packet {
 struct rtw88_tx_packet {
 	uint8_t qsel;
 	uint8_t rate;
+	uint8_t rate_id;
 	uint8_t tid;
 	uint8_t report_id;
 	uint8_t rts_rate;
+	uint8_t ampdu_params;
+	uint8_t ampdu_window;
 	bool no_ack;
 	bool protection;
 	bool hardware_key;
 	bool report;
 	bool raw;
 	bool h2c;
+	bool rate_adapt;
+	bool ampdu;
 };
 
 struct rtw_table;
@@ -165,6 +184,16 @@ int rtw88_rx_resume(struct rtw88_hw *hw);
 int rtw88_tx_quiesce(struct rtw88_hw *hw);
 int rtw88_key_clear(struct rtw88_hw *hw);
 int rtw88_h2c(struct rtw88_hw *hw, uint8_t id, const uint8_t *data, size_t len);
+int rtw88_media_status(struct rtw88_hw *hw, bool connected);
+int rtw88_ra_info(struct rtw88_hw *hw, uint8_t rate_id, uint32_t rate_mask, bool short_gi);
+void rtw88_media_status_encode(uint8_t command[RTW88_H2C_COMMAND],
+    uint8_t mac_id, bool connected);
+void rtw88_ra_info_encode(uint8_t command[RTW88_H2C_COMMAND],
+    uint8_t mac_id, uint8_t rate_id, uint32_t rate_mask, bool short_gi);
+int rtw88_legacy_ra(uint16_t freq, const uint8_t *rates, size_t count,
+    uint8_t *rate_id, uint32_t *rate_mask);
+void rtw88_ht_ra(uint16_t freq, uint8_t mcs, uint8_t *rate_id, uint32_t *rate_mask);
+uint8_t rtw88_legacy_rate(uint8_t descriptor_rate);
 int rtw88_state(struct rtw88_hw *hw, int state, const uint8_t bssid[6],
     uint16_t aid, uint16_t beacon_interval, uint8_t erp, uint16_t response_rates);
 int rtw88_edca(struct rtw88_hw *hw, unsigned int ac, uint8_t aifsn,
@@ -180,5 +209,7 @@ int rtw88_rx_parse(const uint8_t *buf, size_t len, uint16_t freq, uint8_t rfe,
 int rtw88_rx_drain(struct rtw88_hw *hw,
     int (*input)(void *, const struct rtw88_rx_packet *), void *arg);
 int rtw88_tx_report(const uint8_t *data, size_t len, uint8_t *sequence, bool *acked);
+int rtw88_ra_report(const uint8_t *data, size_t len, uint8_t *mac_id,
+    uint8_t *descriptor_rate, bool *short_gi);
 
 #endif

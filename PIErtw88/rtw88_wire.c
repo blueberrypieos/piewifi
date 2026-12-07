@@ -5,11 +5,73 @@
  * Copyright (c) 2021 Jernej Skrabec <jernej.skrabec@gmail.com>
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  * Modified 2026-11-24: Native PIE firmware, efuse and packet format validation with receive aggregate parsing.
+ * Modified 2026-12-06: Encode station rate commands, select legacy rate masks and parse rate reports for PIE.
+ * Modified 2026-12-06: Support HT20 station masks and short guard interval reports for PIE.
+ * Modified 2026-12-06: Encode bounded A-MPDU aggregation with software sequence numbers for PIE.
+ * Modified 2026-12-06: Deliver BlockAck Request frames to the PIE reorder buffer.
+ * Modified 2026-12-07: Require a Block Ack window of at least four frames for aggregation.
  */
 #include <errno.h>
 #include <string.h>
 #include "rtw88.h"
 #include "rtw88_registers.h"
+
+static const uint8_t legacy_rates[] = {2,4,11,22,12,18,24,36,48,72,96,108};
+
+uint8_t
+rtw88_legacy_rate(uint8_t descriptor_rate)
+{
+	return descriptor_rate < sizeof(legacy_rates) ? legacy_rates[descriptor_rate] : 0;
+}
+
+int
+rtw88_legacy_ra(uint16_t freq, const uint8_t *rates, size_t count,
+    uint8_t *rate_id, uint32_t *rate_mask)
+{
+	uint32_t mask = 0;
+	size_t at, rate;
+	if (rates == NULL || rate_id == NULL || rate_mask == NULL || count == 0 || count > 32)
+		return EOPNOTSUPP;
+	for (at = 0; at < count; at++)
+		for (rate = freq > 5000 ? 4 : 0; rate < sizeof(legacy_rates); rate++)
+			if ((rates[at] & 0x7f) == legacy_rates[rate])
+				mask |= BIT(rate);
+	if (mask == 0)
+		return EOPNOTSUPP;
+	*rate_mask = mask;
+	*rate_id = (mask & 0xff0) == 0 ? RTW88_RATEID_B :
+	    (mask & 0xf) == 0 ? RTW88_RATEID_G : RTW88_RATEID_BG;
+	return 0;
+}
+
+void
+rtw88_ht_ra(uint16_t freq, uint8_t mcs, uint8_t *rate_id, uint32_t *rate_mask)
+{
+	*rate_mask = (*rate_mask & (freq > 5000 ? 0x30 : 0x15)) | ((uint32_t)mcs << 12);
+	*rate_id = freq > 5000 ? RTW88_RATEID_GN_1SS : RTW88_RATEID_BGN20_1SS;
+}
+
+void
+rtw88_media_status_encode(uint8_t command[RTW88_H2C_COMMAND],
+    uint8_t mac_id, bool connected)
+{
+	memset(command, 0, RTW88_H2C_COMMAND);
+	command[0] = H2C_CMD_MEDIA_STATUS_RPT;
+	command[1] = connected ? 1 : 0;
+	command[2] = mac_id;
+}
+
+void
+rtw88_ra_info_encode(uint8_t command[RTW88_H2C_COMMAND],
+    uint8_t mac_id, uint8_t rate_id, uint32_t rate_mask, bool short_gi)
+{
+	memset(command, 0, RTW88_H2C_COMMAND);
+	command[0] = H2C_CMD_RA_INFO;
+	command[1] = mac_id;
+	command[2] = (rate_id & 0x1f) | BIT(5) | (short_gi ? BIT(7) : 0);
+	command[3] = BIT(6);
+	rtw88_put32(command + 4, rate_mask);
+}
 
 int
 rtw88_decode_efuse(const uint8_t *physical, size_t physical_len,
@@ -90,10 +152,15 @@ rtw88_tx_descriptor(uint8_t *dst, size_t capacity, const uint8_t *frame,
     size_t len, const struct rtw88_tx_packet *tx)
 {
 	uint16_t check = 0;
-	uint32_t word;
+	uint32_t word, max_agg;
 	size_t i;
 	if (dst == NULL || tx == NULL || len == 0 || len > UINT16_MAX ||
 	    capacity < RTW88_TXDESC || (!tx->raw && (frame == NULL || len < 24)))
+		return EINVAL;
+	if (tx->ampdu && (tx->raw || tx->h2c || tx->report || !tx->rate_adapt ||
+	    tx->no_ack || tx->ampdu_window < 4 || tx->ampdu_window > 64 ||
+	    (tx->ampdu_params & ~0x1f) != 0 || len < 26 || frame[0] != 0x88 ||
+	    (frame[4] & 1) != 0))
 		return EINVAL;
 	memset(dst, 0, RTW88_TXDESC);
 	word = (uint32_t)len;
@@ -102,12 +169,26 @@ rtw88_tx_descriptor(uint8_t *dst, size_t capacity, const uint8_t *frame,
 	if (!tx->raw && (frame[4] & 1) != 0)
 		word |= BIT(24);
 	rtw88_put32(dst, word);
-	word = (uint32_t)tx->qsel << 8;
+	word = (uint32_t)tx->qsel << 8 |
+	    rtw88_field(tx->rate_id, RTW_TX_DESC_W1_RATE_ID);
 	if (tx->hardware_key)
 		word |= 3 << 22;
 	rtw88_put32(dst + 4, word);
-	rtw88_put32(dst + 8, tx->report ? BIT(19) : 0);
-	rtw88_put32(dst + 12, tx->h2c ? 0 : BIT(8) | BIT(10) | (tx->protection ? BIT(12) : 0));
+	word = tx->report ? BIT(19) : 0;
+	if (tx->ampdu)
+		word |= RTW_TX_DESC_W2_AGG_EN |
+		    rtw88_field((tx->ampdu_params >> 2) & 7, RTW_TX_DESC_W2_AMPDU_DEN);
+	rtw88_put32(dst + 8, word);
+	word = tx->h2c || tx->rate_adapt ? 0 : BIT(8) | BIT(10);
+	if (tx->ampdu) {
+		max_agg = (4U << (tx->ampdu_params & 3)) - 1;
+		if (max_agg > tx->ampdu_window / 2U - 1)
+			max_agg = tx->ampdu_window / 2U - 1;
+		word |= rtw88_field(max_agg, RTW_TX_DESC_W3_MAX_AGG_NUM);
+	}
+	if (!tx->h2c && tx->protection)
+		word |= BIT(12);
+	rtw88_put32(dst + 12, word);
 	rtw88_put32(dst + 16, tx->rate | (tx->protection ? (uint32_t)tx->rts_rate << 24 : 0));
 	rtw88_put32(dst + 24, tx->report_id);
 	if (!tx->raw)
@@ -173,7 +254,8 @@ rtw88_rx_parse(const uint8_t *buf, size_t len, uint16_t freq, uint8_t rfe,
 		packet.timestamp = rtw88_get32(buf + at + 20);
 		packet.rssi = (w0 & BIT(26)) != 0 ? rx_signal(buf + at + RTW88_RXDESC + shift, info, rfe) : -100;
 		packet.decrypted = (w0 & BIT(27)) == 0 && ((w0 >> 20) & 7) == 4;
-		if (packet.c2h || ((w0 & (BIT(14) | BIT(15))) == 0 && payload >= 24 && payload <= RTW88_MAX_FRAME)) {
+		if (packet.c2h || ((w0 & (BIT(14) | BIT(15))) == 0 && payload <= RTW88_MAX_FRAME &&
+		    (payload >= 24 || (payload >= 20 && packet.data[0] == 0x84)))) {
 			error = input(arg, &packet);
 			if (error != 0)
 				return error;
@@ -203,5 +285,25 @@ rtw88_tx_report(const uint8_t *data, size_t len, uint8_t *sequence, bool *acked)
 		return ENOENT;
 	*sequence = data[8] & 0xfc;
 	*acked = (data[2] & 0xc0) == 0;
+	return 0;
+}
+
+int
+rtw88_ra_report(const uint8_t *data, size_t len, uint8_t *mac_id,
+    uint8_t *descriptor_rate, bool *short_gi)
+{
+	uint8_t rate;
+	if (data == NULL || mac_id == NULL || descriptor_rate == NULL || short_gi == NULL)
+		return EINVAL;
+	if (len == 0 || data[0] != 0x0c)
+		return ENOENT;
+	if (len < 9)
+		return EINVAL;
+	rate = data[2] & 0x7f;
+	if (rate > RTW88_RATE_MCS7)
+		return EOPNOTSUPP;
+	*mac_id = data[3];
+	*descriptor_rate = rate;
+	*short_gi = (data[2] & BIT(7)) != 0;
 	return 0;
 }

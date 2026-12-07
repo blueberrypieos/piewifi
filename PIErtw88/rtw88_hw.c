@@ -5,6 +5,9 @@
  * Copyright (c) 2021 Jernej Skrabec <jernej.skrabec@gmail.com>
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  * Modified 2026-11-24: Native PIE power, firmware, security and MAC operations with receive drain and quiesce loops.
+ * Modified 2026-12-06: Send station media and rate commands through firmware mailboxes for PIE.
+ * Modified 2026-12-06: Pass the negotiated short guard interval to rate commands for PIE.
+ * Modified 2026-12-06: Report a timeout when transmit queues do not drain on PIE.
  */
 #include <errno.h>
 #include <string.h>
@@ -317,6 +320,7 @@ rtw88_download_firmware(struct rtw88_hw *hw, const uint8_t *buf, size_t len)
 	if (error == 0)
 		hw->firmware_ready = true;
 	hw->h2c_seq = 0;
+	hw->h2c_box = 0;
 	return error;
 }
 
@@ -345,6 +349,39 @@ rtw88_h2c(struct rtw88_hw *hw, uint8_t id, const uint8_t *data, size_t len)
 		return error;
 	memcpy(hw->scratch + RTW88_TXDESC, packet, sizeof(packet));
 	return rtw88_write_port(hw, tx.qsel, hw->scratch, RTW88_TXDESC + sizeof(packet), true);
+}
+
+static int
+h2c_command(struct rtw88_hw *hw, const uint8_t command[RTW88_H2C_COMMAND])
+{
+	uint8_t box = hw->h2c_box;
+	int error;
+	if (!hw->firmware_ready || box >= 4)
+		return EINVAL;
+	error = rtw88_poll(hw, REG_HMETFR, BIT(box), 0, 1, 100, 30);
+	if (error != 0)
+		return error;
+	rtw88_write32(hw, REG_HMEBOX0_EX + 4U * box, rtw88_get32(command + 4));
+	rtw88_write32(hw, REG_HMEBOX0 + 4U * box, rtw88_get32(command));
+	if (hw->error == 0)
+		hw->h2c_box = (box + 1) % 4;
+	return hw->error;
+}
+
+int
+rtw88_media_status(struct rtw88_hw *hw, bool connected)
+{
+	uint8_t command[RTW88_H2C_COMMAND];
+	rtw88_media_status_encode(command, 0, connected);
+	return h2c_command(hw, command);
+}
+
+int
+rtw88_ra_info(struct rtw88_hw *hw, uint8_t rate_id, uint32_t rate_mask, bool short_gi)
+{
+	uint8_t command[RTW88_H2C_COMMAND];
+	rtw88_ra_info_encode(command, 0, rate_id, rate_mask, short_gi);
+	return h2c_command(hw, command);
 }
 
 int
@@ -504,7 +541,7 @@ rtw88_tx_quiesce(struct rtw88_hw *hw)
 	}
 	rtw88_write8(hw, REG_TXPAUSE, 0xff);
 	hw->tx_paused = true;
-	return hw->error;
+	return hw->error != 0 ? hw->error : empty ? 0 : ETIMEDOUT;
 }
 
 int

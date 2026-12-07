@@ -358,6 +358,20 @@ get_status(struct pie80211_status *st)
 	return drv(PIE80211_CMD_STATUS, st, sizeof(*st), 0);
 }
 
+static void
+print_tids(uint16_t tids)
+{
+	int tid, first = 1;
+
+	for (tid = 0; tid < 16; tid++) {
+		if ((tids & (1U << tid)) == 0)
+			continue;
+		printf("%s%d", first ? "" : ",", tid);
+		first = 0;
+	}
+	printf("%s\n", first ? "none" : "");
+}
+
 static int
 cmd_status(void)
 {
@@ -390,6 +404,10 @@ cmd_status(void)
 	printf("\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nchannel\t%u\nrssi\t%d\nrate\t%u kb/s\n",
 	    st.bssid[0], st.bssid[1], st.bssid[2], st.bssid[3], st.bssid[4], st.bssid[5],
 	    st.channel, st.rssi, st.rate_kbps);
+	printf("rx-ba\t");
+	print_tids(st.rx_ba_tids);
+	printf("tx-ba\t");
+	print_tids(st.tx_ba_tids);
 	return 0;
 }
 

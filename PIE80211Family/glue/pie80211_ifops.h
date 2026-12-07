@@ -7,10 +7,12 @@
 
 struct pie80211_ifnet;
 struct pie80211_mbuf_list;
+struct pie80211_mbuf;
 
 struct pie80211_ifops {
 	void (*input)(struct pie80211_ifnet *, struct pie80211_mbuf_list *);
 	void (*link_state)(struct pie80211_ifnet *);
+	int (*rx_key_valid)(struct pie80211_ifnet *, struct pie80211_mbuf *);
 };
 
 #endif

@@ -5,6 +5,7 @@
  * Copyright (c) 2021 Jernej Skrabec <jernej.skrabec@gmail.com>
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  * Modified 2026-11-24: Native PIE SDIO transport with checked errors and one-block receive reads.
+ * Modified 2026-12-06: Multi-block receive reads and fewer free page reads.
  */
 #include <errno.h>
 #include <string.h>
@@ -325,7 +326,7 @@ rtw88_read_port(struct rtw88_hw *hw, void *buf, size_t len)
 	int error = 0, next;
 	if (len == 0 || hw->io.max_request == 0 || hw->io.block_size == 0)
 		return EINVAL;
-	limit = hw->io.max_request < hw->io.block_size ? hw->io.max_request : hw->io.block_size;
+	limit = hw->io.max_request;
 	while (len != 0) {
 		chunk = len < limit ? len : limit;
 		next = hw->io.read(hw->io.ctx, addr, p, chunk, true);
@@ -340,10 +341,35 @@ rtw88_read_port(struct rtw88_hw *hw, void *buf, size_t len)
 int
 rtw88_tx_free(struct rtw88_hw *hw, uint32_t pages[3])
 {
+	uint8_t buf[12];
 	unsigned int i;
-	for (i = 0; i < 3; i++)
-		pages[i] = rtw88_read32(hw, RTW88_LOCAL + 0x20 + 4 * (uint32_t)i) & UINT32_C(0x0fff0fff);
+	if (hw->powered && hw->error == 0) {
+		rtw88_fail(hw, hw->io.read(hw->io.ctx, bus_address(hw, RTW88_LOCAL + 0x20), buf, sizeof(buf), true));
+		for (i = 0; i < 3; i++)
+			pages[i] = hw->error == 0 ? rtw88_get32(buf + 4 * i) & UINT32_C(0x0fff0fff) : 0;
+	} else {
+		for (i = 0; i < 3; i++)
+			pages[i] = rtw88_read32(hw, RTW88_LOCAL + 0x20 + 4 * (uint32_t)i) & UINT32_C(0x0fff0fff);
+	}
+	if (hw->error == 0) {
+		memcpy(hw->tx_free, pages, sizeof(hw->tx_free));
+		hw->tx_free_valid = true;
+	}
 	return hw->error;
+}
+
+static uint32_t
+page_field(const uint32_t pages[3], unsigned int field)
+{
+	return (pages[field / 2] >> (16 * (field % 2))) & 0xfff;
+}
+
+static void
+page_take(uint32_t pages[3], unsigned int field, uint32_t count)
+{
+	uint32_t shift = 16 * (field % 2);
+	pages[field / 2] = (pages[field / 2] & ~(UINT32_C(0xfff) << shift)) |
+	    ((page_field(pages, field) - count) << shift);
 }
 
 int
@@ -370,26 +396,34 @@ rtw88_write_port(struct rtw88_hw *hw, uint8_t qsel, const void *buf,
 		return EINVAL;
 	}
 	if (check_space) {
-		pages[0] = rtw88_read32(hw, RTW88_LOCAL + 0x20);
-		pages[1] = rtw88_read32(hw, RTW88_LOCAL + 0x24);
-		pages[2] = rtw88_read32(hw, RTW88_LOCAL + 0x28);
-		if (hw->error != 0)
-			return hw->error;
 		field = qsel == 16 || qsel == 17 || qsel == 19 ? 0 : qsel == 18 ? 4 :
 		    address == (5 << 13) ? 1 : 2;
-		dedicated = (pages[field / 2] >> (16 * (field % 2))) & 0xfff;
-		free_pages = dedicated + ((pages[1] >> 16) & 0xfff);
 		needed = (uint32_t)((padded + 127) / 128);
+		if (hw->tx_free_valid)
+			memcpy(pages, hw->tx_free, sizeof(pages));
+		if (!hw->tx_free_valid || needed > page_field(pages, field) + page_field(pages, 3)) {
+			if (rtw88_tx_free(hw, pages) != 0)
+				return hw->error;
+		}
+		dedicated = page_field(pages, field);
+		free_pages = dedicated + page_field(pages, 3);
 		if (needed > free_pages)
 			return EAGAIN;
+	} else {
+		hw->tx_free_valid = false;
 	}
 	address |= (uint32_t)((len + 3) / 4);
 	memmove(hw->scratch, buf, len);
 	memset(hw->scratch + len, 0, padded - len);
 	error = hw->io.write(hw->io.ctx, address, hw->scratch, padded, true);
-	if (error == 0 && check_space) {
+	if (error != 0)
+		hw->tx_free_valid = false;
+	else if (check_space) {
 		hw->tx_used[field] += (uint16_t)(needed < dedicated ? needed : dedicated);
 		hw->tx_used[3] += (uint16_t)(needed > dedicated ? needed - dedicated : 0);
+		page_take(pages, field, needed < dedicated ? needed : dedicated);
+		page_take(pages, 3, needed > dedicated ? needed - dedicated : 0);
+		memcpy(hw->tx_free, pages, sizeof(hw->tx_free));
 	}
 	return error;
 }

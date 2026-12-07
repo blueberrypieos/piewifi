@@ -1,0 +1,40 @@
+Description: Honor the peer Block Ack parameters
+ Use the window and timeout from a successful ADDBA response before
+ notifying the driver. Refuse a delayed Block Ack policy.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-06
+
+--- a/src/openbsd-src/sys/net80211/ieee80211_input.c
++++ b/src/openbsd-src/sys/net80211/ieee80211_input.c
+@@ -31,6 +31,7 @@
+  */
+ /* Modified 2026-11-19: includes whose names xnu also has are quoted, to find PIE's headers. */
+ /* Modified 2026-11-19: ieee80211_input_hwdecrypt() frees the frames it drops. */
++/* Modified 2026-12-06: the peer's Block Ack window and timeout are used, and delayed Block Ack is refused. */
+ 
+ #include "bpfilter.h"
+ 
+@@ -3221,6 +3222,22 @@
+ 		return;
+ 	}
+ 
++	if (!(params & IEEE80211_ADDBA_BA_POLICY)) {
++		ieee80211_addba_resp_refuse(ic, ni, tid,
++		    IEEE80211_STATUS_UNSPECIFIED);
++		IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
++		    IEEE80211_ACTION_DELBA,
++		    IEEE80211_REASON_SETUP_REQUIRED << 16 | 1 << 8 | tid);
++		return;
++	}
++	if (bufsz != 0 && bufsz < ba->ba_winsize)
++		ba->ba_winsize = bufsz;
++	ba->ba_winend = (ba->ba_winstart + ba->ba_winsize - 1) & 0xfff;
++	ba->ba_timeout_val = timeout * IEEE80211_DUR_TU;
++	ba->ba_params = (params & (IEEE80211_ADDBA_AMSDU |
++	    IEEE80211_ADDBA_BA_POLICY | IEEE80211_ADDBA_TID_MASK)) |
++	    (ba->ba_winsize << IEEE80211_ADDBA_BUFSZ_SHIFT);
++
+ 	/* notify drivers of this new Block Ack agreement */
+ 	if (ic->ic_ampdu_tx_start != NULL)
+ 		err = ic->ic_ampdu_tx_start(ic, ni, tid);

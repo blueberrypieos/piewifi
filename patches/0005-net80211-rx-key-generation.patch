@@ -1,0 +1,31 @@
+Description: Validate receive key generations after reordering
+ Reject hardware-decrypted frames from an old key generation before
+ replay processing. This also covers reordered frames.
+ This hook uses the PIE receive metadata and stays local to PIE.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+
+--- a/src/openbsd-src/sys/net80211/ieee80211_input.c
++++ b/src/openbsd-src/sys/net80211/ieee80211_input.c
+@@ -32,6 +32,7 @@
+ /* Modified 2026-11-19: includes whose names xnu also has are quoted, to find PIE's headers. */
+ /* Modified 2026-11-19: ieee80211_input_hwdecrypt() frees the frames it drops. */
+ /* Modified 2026-12-06: the peer's Block Ack window and timeout are used, and delayed Block Ack is refused. */
++/* Modified 2026-12-07: validate the receive key generation before replay processing. */
+ 
+ #include "bpfilter.h"
+ 
+@@ -167,6 +168,12 @@
+ 	uint64_t pn, *prsc;
+ 	int hdrlen;
+ 
++	if (!pie80211_if_rx_key_valid(&ic->ic_if, m)) {
++		ic->ic_stats.is_rx_wepfail++;
++		m_freem(m);
++		return NULL;
++	}
++
+ 	k = ieee80211_get_rxkey(ic, m, ni);
+ 	if (k == NULL) {
+ 		m_freem(m);

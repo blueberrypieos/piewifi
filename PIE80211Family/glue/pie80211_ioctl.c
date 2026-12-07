@@ -145,6 +145,7 @@ status(struct ieee80211com *ic, struct pie80211_status *out)
 {
 	struct ieee80211_node *ni = ic->ic_bss;
 	const struct ieee80211_rateset *rs;
+	int tid;
 
 	memset(out, 0, sizeof(*out));
 	out->state = (uint32_t)ic->ic_state;
@@ -161,6 +162,12 @@ status(struct ieee80211com *ic, struct pie80211_status *out)
 	rs = &ni->ni_rates;
 	if (ni->ni_txrate >= 0 && ni->ni_txrate < rs->rs_nrates)
 		out->rate_kbps = (rs->rs_rates[ni->ni_txrate] & IEEE80211_RATE_VAL) * 500U;
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+		if (ni->ni_rx_ba[tid].ba_state == IEEE80211_BA_AGREED)
+			out->rx_ba_tids |= 1U << tid;
+		if (ni->ni_tx_ba[tid].ba_state == IEEE80211_BA_AGREED)
+			out->tx_ba_tids |= 1U << tid;
+	}
 	return 0;
 }
 

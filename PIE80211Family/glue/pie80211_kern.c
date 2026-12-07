@@ -176,6 +176,14 @@ pie80211_if_link_state_change(struct ifnet *ifp)
 		ops->link_state(ifp);
 }
 
+int
+pie80211_if_rx_key_valid(struct ifnet *ifp, struct mbuf *m)
+{
+	const struct pie80211_ifops *ops = ifp->if_pie;
+
+	return ops == NULL || ops->rx_key_valid == NULL || ops->rx_key_valid(ifp, m);
+}
+
 void
 pie80211_ifmedia_init(struct ifmedia *ifm, pie80211_ifm_change_t ch, pie80211_ifm_stat_t st)
 {
