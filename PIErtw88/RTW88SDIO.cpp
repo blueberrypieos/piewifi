@@ -156,19 +156,41 @@ rtw88_worker_free(struct rtw88_worker *worker)
 class RTW88SDIO : public PIE80211Controller {
 	OSDeclareDefaultStructors(RTW88SDIO);
 	struct rtw88_pie *fPie;
+	IOLock *fAttachLock;
+	bool fStopping;
+	static int attached(void *owner, struct pie80211_drv *driver, int error);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(RTW88SDIO, PIE80211Controller);
 
+int
+RTW88SDIO::attached(void *owner, struct pie80211_drv *driver, int error)
+{
+	RTW88SDIO *self = static_cast<RTW88SDIO *>(owner);
+	bool stopping;
+	IOLockLock(self->fAttachLock);
+	stopping = self->fStopping || self->isInactive();
+	if (!stopping && driver != NULL && !self->attachDriver(driver))
+		error = ENXIO;
+	IOLockUnlock(self->fAttachLock);
+	if (stopping)
+		return ECANCELED;
+	if (error != 0) {
+		IOLog("RTW88SDIO: attach failed: %d\n", error);
+		self->terminate();
+	}
+	return error;
+}
+
 bool
 RTW88SDIO::start(IOService *provider)
 {
 	uint32_t enabled = 1;
-	struct pie80211_drv *driver;
-	int error = ENOMEM;
 	fPie = NULL;
+	fAttachLock = NULL;
+	fStopping = false;
 	if (PE_parse_boot_argn("pie_wifi", &enabled, sizeof(enabled)) && enabled == 0)
 		return false;
 	if (!PIE80211Controller::start(provider))
@@ -178,23 +200,34 @@ RTW88SDIO::start(IOService *provider)
 		{true, 600, 1000},
 		{true, 600, 1000},
 	};
-	fPie = rtw88_pie_new(reinterpret_cast<struct pie_sdio_func *>(provider), &initialProfile);
-	driver = fPie != NULL ? rtw88_pie_attach(fPie, &error) : NULL;
-	if (driver == NULL || !attachDriver(driver)) {
-		IOLog("RTW88SDIO: attach failed: %d\n", error);
-		rtw88_pie_delete(fPie);
-		fPie = NULL;
+	fAttachLock = IOLockAlloc();
+	if (fAttachLock != NULL)
+		fPie = rtw88_pie_new(reinterpret_cast<struct pie_sdio_func *>(provider), &initialProfile);
+	if (fPie == NULL) {
+		IOLog("RTW88SDIO: attach failed: %d\n", ENOMEM);
+		if (fAttachLock != NULL)
+			IOLockFree(fAttachLock);
+		fAttachLock = NULL;
 		PIE80211Controller::stop(provider);
 		return false;
 	}
+	rtw88_pie_attach_later(fPie, attached, this);
 	return true;
 }
 
 void
 RTW88SDIO::stop(IOService *provider)
 {
+	if (fAttachLock != NULL) {
+		IOLockLock(fAttachLock);
+		fStopping = true;
+		IOLockUnlock(fAttachLock);
+	}
 	detachDriver();
 	rtw88_pie_delete(fPie);
 	fPie = NULL;
+	if (fAttachLock != NULL)
+		IOLockFree(fAttachLock);
+	fAttachLock = NULL;
 	PIE80211Controller::stop(provider);
 }

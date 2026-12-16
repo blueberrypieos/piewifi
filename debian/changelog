@@ -1,3 +1,20 @@
+piewifi (5) blueberry-pie-os; urgency=medium
+
+  * After PIErtw88 gives up on a card that keeps failing, it resets the
+    card and sets it up again after 5 s and 15 s, then 10 times every
+    60 s, then every 10 min. When the card comes back, the interface
+    starts again and rejoins. The driver logs one line when it starts
+    trying, and one when the link has run cleanly for a minute.
+    Each try that brings the card back also logs that the driver
+    restarted. When the host has given up on the card, the driver logs
+    that the card is gone and stops trying.
+  * PIErtw88 sets the card up on its own thread, so the kext loads at
+    once.
+  * PIErtw88 powers the chip off when the card fails to come up and at
+    unload, also after a bus error.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 09 Dec 2026 23:00:00 +0000
+
 piewifi (4) blueberry-pie-os; urgency=medium
 
   * rtw88 sets the chip up again after a host card reset only while the

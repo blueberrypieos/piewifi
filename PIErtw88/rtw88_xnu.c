@@ -216,13 +216,19 @@ rtw88_os_stop_error(const char *stage, uint32_t address, int error)
 void
 rtw88_os_fault(const char *stage, int error)
 {
-	IOLog("RTW88SDIO: %s failed: %d, interface down/up to retry\n", stage, error);
+	IOLog("RTW88SDIO: %s failed: %d, trying again in 5 and 15 s, 10 times every 60 s, then every 10 min\n", stage, error);
 }
 
 void
 rtw88_os_recovered(void)
 {
-	IOLog("RTW88SDIO: recovered after interface down/up\n");
+	IOLog("RTW88SDIO: recovered\n");
+}
+
+void
+rtw88_os_gone(void)
+{
+	IOLog("RTW88SDIO: the card is gone, the driver stops trying\n");
 }
 
 void

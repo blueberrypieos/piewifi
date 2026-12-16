@@ -30,6 +30,7 @@ void rtw88_os_failure(const char *stage, uint32_t address, int error);
 void rtw88_os_stop_error(const char *stage, uint32_t address, int error);
 void rtw88_os_fault(const char *stage, int error);
 void rtw88_os_recovered(void);
+void rtw88_os_gone(void);
 void rtw88_os_drain_deferred(void);
 int rtw88_os_firmware(uint8_t **data, size_t *size);
 struct rtw88_worker *rtw88_worker_new(void (*fn)(void *), void *arg);
@@ -38,6 +39,8 @@ void rtw88_worker_stop(struct rtw88_worker *worker);
 void rtw88_worker_free(struct rtw88_worker *worker);
 struct rtw88_pie *rtw88_pie_new(struct pie_sdio_func *function, const struct rtw88_board_profile *profile);
 struct pie80211_drv *rtw88_pie_attach(struct rtw88_pie *pie, int *error);
+void rtw88_pie_attach_later(struct rtw88_pie *pie,
+    int (*done)(void *owner, struct pie80211_drv *driver, int error), void *owner);
 void rtw88_pie_delete(struct rtw88_pie *pie);
 #ifdef __cplusplus
 }

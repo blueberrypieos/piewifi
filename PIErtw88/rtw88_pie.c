@@ -39,6 +39,7 @@
 #define RECOVERY_WINDOW_NS UINT64_C(60000000000)
 #define TX_STALL_NS UINT64_C(2000000000)
 #define TX_DRAIN_NS (2 * TX_STALL_NS)
+#define RETRY_STEPS 13
 
 struct rtw88_queued {
 	struct pie80211_mbuf *m;
@@ -54,6 +55,8 @@ struct rtw88_pie {
 	struct pie_sdio_func *function;
 	struct rtw88_os *os;
 	struct pie80211_drv *driver;
+	int (*attach_done)(void *, struct pie80211_drv *, int);
+	void *attach_owner;
 	uint8_t *firmware;
 	size_t firmware_size;
 	unsigned int generation;
@@ -66,13 +69,16 @@ struct rtw88_pie {
 	unsigned int tx_count;
 	unsigned int report_next;
 	unsigned int retries;
+	unsigned int retry_step;
 	uint64_t last_failure;
+	uint64_t retry_at;
 	uint64_t tx_drain_deadline;
 	uint64_t tx_since[5];
 	uint32_t tx_idle[3];
 	uint32_t tx_last[3];
 	unsigned int host_generation;
 	bool ready;
+	bool attach_pending;
 	bool closing;
 	bool desired_up;
 	bool up;
@@ -82,6 +88,8 @@ struct rtw88_pie {
 	bool reset_registered;
 	bool faulted;
 	bool fault_recovery;
+	bool retrying;
+	bool quiet;
 	bool reset_on_start;
 	bool tx_draining;
 	bool media_connected;
@@ -121,8 +129,9 @@ wipe(void *buf, size_t len)
 static int
 read_byte(void *arg, uint32_t addr, uint8_t *value)
 {
-	int error = pie_sdio_read1(arg, 1, addr, value);
-	if (error != 0)
+	struct rtw88_pie *pie = arg;
+	int error = pie_sdio_read1(pie->function, 1, addr, value);
+	if (error != 0 && !pie->quiet)
 		rtw88_os_failure("CMD52 read", addr, error);
 	return error;
 }
@@ -130,8 +139,9 @@ read_byte(void *arg, uint32_t addr, uint8_t *value)
 static int
 write_byte(void *arg, uint32_t addr, uint8_t value)
 {
-	int error = pie_sdio_write1(arg, 1, addr, value);
-	if (error != 0)
+	struct rtw88_pie *pie = arg;
+	int error = pie_sdio_write1(pie->function, 1, addr, value);
+	if (error != 0 && !pie->quiet)
 		rtw88_os_failure("CMD52 write", addr, error);
 	return error;
 }
@@ -139,8 +149,9 @@ write_byte(void *arg, uint32_t addr, uint8_t value)
 static int
 read_bytes(void *arg, uint32_t addr, void *buf, size_t len, bool incr)
 {
-	int error = pie_sdio_read(arg, addr, buf, len, incr);
-	if (error != 0)
+	struct rtw88_pie *pie = arg;
+	int error = pie_sdio_read(pie->function, addr, buf, len, incr);
+	if (error != 0 && !pie->quiet)
 		rtw88_os_failure("CMD53 read", addr, error);
 	return error;
 }
@@ -148,8 +159,9 @@ read_bytes(void *arg, uint32_t addr, void *buf, size_t len, bool incr)
 static int
 write_bytes(void *arg, uint32_t addr, const void *buf, size_t len, bool incr)
 {
-	int error = pie_sdio_write(arg, addr, buf, len, incr);
-	if (error != 0)
+	struct rtw88_pie *pie = arg;
+	int error = pie_sdio_write(pie->function, addr, buf, len, incr);
+	if (error != 0 && !pie->quiet)
 		rtw88_os_failure("CMD53 write", addr, error);
 	return error;
 }
@@ -218,16 +230,16 @@ initialize(struct rtw88_pie *pie)
 	if (pie->generation == 0 || pie->hw.io.max_request < 512)
 		return ENXIO;
 	error = rtw88_power(&pie->hw, true);
-	if (error != 0)
+	if (error != 0 && !pie->quiet)
 		rtw88_os_failure("power", pie->hw.failed_register, error);
 	if (error == 0) {
 		error = rtw88_download_firmware(&pie->hw, pie->firmware, pie->firmware_size);
-		if (error != 0)
+		if (error != 0 && !pie->quiet)
 			rtw88_os_failure("firmware", pie->hw.failed_register, error);
 	}
 	if (error == 0) {
 		error = rtw88_read_efuse(&pie->hw);
-		if (error != 0)
+		if (error != 0 && !pie->quiet)
 			rtw88_os_failure("efuse", pie->hw.failed_register, error);
 	}
 	if (error == 0) {
@@ -846,6 +858,19 @@ defer_commands(struct rtw88_pie *pie, unsigned int flags,
 }
 
 static void
+quiet_card(struct rtw88_pie *pie)
+{
+	if (!pie->function_enabled || pie_sdio_claim(pie->function) != 0)
+		return;
+	(void)rtw88_irq_mask(&pie->hw, 0);
+	if (pie->interrupt_registered) {
+		(void)pie_sdio_interrupt_unregister(pie->function);
+		pie->interrupt_registered = false;
+	}
+	pie_sdio_release(pie->function);
+}
+
+static void
 defer_reset(struct rtw88_pie *pie, unsigned int retries, uint64_t last_failure)
 {
 	pie->up = false;
@@ -866,16 +891,133 @@ defer_reset(struct rtw88_pie *pie, unsigned int retries, uint64_t last_failure)
 	if (pie->desired_up)
 		pie->pending |= P_START;
 	rtw88_os_unlock(pie->os);
-	if (pie_sdio_claim(pie->function) == 0) {
-		(void)rtw88_irq_mask(&pie->hw, 0);
-		if (pie->interrupt_registered) {
-			(void)pie_sdio_interrupt_unregister(pie->function);
-			pie->interrupt_registered = false;
-		}
-		pie_sdio_release(pie->function);
-	}
+	quiet_card(pie);
 	purge_transmit(pie);
 	rtw88_os_kick(pie->os);
+}
+
+static int
+reset_card(struct rtw88_pie *pie)
+{
+	unsigned int at, settle;
+	int error = 0;
+	if (pie_sdio_generation(pie->function) == pie->generation)
+		error = pie_sdio_reset_card(pie->function);
+	settle = pie_sdio_generation(pie->function);
+	pie_sdio_release(pie->function);
+	if (error != 0)
+		return error;
+	for (at = 0;; at++) {
+		rtw88_os_delay(RESET_WAIT_US);
+		error = pie_sdio_claim(pie->function);
+		if (error != 0)
+			return error;
+		if (pie_sdio_generation(pie->function) == settle)
+			break;
+		settle = pie_sdio_generation(pie->function);
+		pie_sdio_release(pie->function);
+		if (at == 2)
+			return EAGAIN;
+	}
+	error = initialize(pie);
+	if (error == 0 && !pie->interrupt_registered) {
+		error = pie_sdio_interrupt_register(pie->function, interrupt, pie);
+		pie->interrupt_registered = error == 0;
+	}
+	pie_sdio_release(pie->function);
+	return error;
+}
+
+static void
+schedule_retry(struct rtw88_pie *pie, uint64_t now)
+{
+	uint64_t delay = UINT64_C(60000000000);
+	if (pie->retry_step == 0)
+		delay = UINT64_C(5000000000);
+	else if (pie->retry_step == 1)
+		delay = UINT64_C(15000000000);
+	else if (pie->retry_step == RETRY_STEPS - 1)
+		delay = UINT64_C(600000000000);
+	pie->retry_at = now + delay;
+	if (pie->retry_step < RETRY_STEPS - 1)
+		pie->retry_step++;
+}
+
+static void
+retry_card(struct rtw88_pie *pie)
+{
+	bool back = false, gone = false;
+	int error;
+	pie->quiet = true;
+	error = pie_sdio_claim(pie->function);
+	if (error == 0 && pie_sdio_generation(pie->function) == 0) {
+		pie_sdio_release(pie->function);
+		error = ENXIO;
+	} else if (error == 0)
+		error = reset_card(pie);
+	rtw88_os_lock(pie->os);
+	if (!pie->closing && pie->faulted && !pie->fault_recovery) {
+		if (error == 0) {
+			pie->faulted = false;
+			pie->reset_on_start = false;
+			pie->retries = 3;
+			pie->last_failure = rtw88_os_now();
+			pie80211_drv_fault(pie->driver, 0);
+			back = true;
+		} else if (error == ENXIO) {
+			pie->retrying = false;
+			pie->retry_step = 0;
+			gone = true;
+		} else
+			schedule_retry(pie, rtw88_os_now());
+	}
+	rtw88_os_unlock(pie->os);
+	if (error != 0 && pie->interrupt_registered)
+		quiet_card(pie);
+	pie->quiet = false;
+	if (back)
+		pie80211_drv_restart(pie->driver);
+	else if (gone)
+		rtw88_os_gone();
+}
+
+static void
+power_off(struct rtw88_pie *pie)
+{
+	if (pie_sdio_generation(pie->function) == 0)
+		return;
+	if (pie->hw.error == 0 && pie->hw.powered)
+		(void)rtw88_key_clear(&pie->hw);
+	if (pie->hw.error != 0) {
+		pie->hw.error = 0;
+		pie->quiet = true;
+	}
+	(void)rtw88_power(&pie->hw, false);
+	pie->quiet = false;
+}
+
+static void
+attach_now(struct rtw88_pie *pie)
+{
+	struct pie80211_drv *driver;
+	int error;
+	driver = rtw88_pie_attach(pie, &error);
+	error = pie->attach_done(pie->attach_owner, driver, driver != NULL ? 0 : error);
+	if (error == 0)
+		return;
+	rtw88_os_lock(pie->os);
+	pie->ready = false;
+	rtw88_os_unlock(pie->os);
+	if (!pie->function_enabled || pie_sdio_claim(pie->function) != 0)
+		return;
+	if (pie->interrupt_registered) {
+		(void)pie_sdio_interrupt_unregister(pie->function);
+		pie->interrupt_registered = false;
+	}
+	power_off(pie);
+	(void)pie_sdio_disable(pie->function);
+	pie->function_enabled = false;
+	pie_sdio_release(pie->function);
 }
 
 static void
@@ -887,11 +1029,12 @@ worker(void *arg)
 	struct pie80211_drv_edca edca[4];
 	struct pie_rtw_reg_channel allowed[PIE80211_DRV_MAXCHAN];
 	struct pie80211_drv_chan channels[PIE80211_DRV_MAXCHAN];
-	unsigned int flags, epoch, at, host_generation, settle, retries;
+	unsigned int flags, epoch, at, host_generation, retries;
 	uint64_t key_epoch, key_generation, last_failure;
 	uint16_t response_rates = 0;
 	bool desired, closing, state_done = false, key_done = false, start_done = false;
 	bool stopping, start_reset, new_fault = false, recovered = false, cancelled = false;
+	bool settled = false;
 	char country[2];
 	int error = 0, key_error = 0, irq_error;
 	const char *stage = "bus claim";
@@ -899,8 +1042,21 @@ worker(void *arg)
 	size_t count = 0;
 	uint64_t now;
 	rtw88_os_lock(pie->os);
+	if (pie->attach_pending && !pie->closing) {
+		pie->attach_pending = false;
+		rtw88_os_unlock(pie->os);
+		attach_now(pie);
+		return;
+	}
 	if (!pie->ready || pie->closing) {
 		rtw88_os_unlock(pie->os);
+		return;
+	}
+	if (pie->faulted && !pie->fault_recovery && pie->retry_at != 0 &&
+	    rtw88_os_now() >= pie->retry_at) {
+		pie->retry_at = 0;
+		rtw88_os_unlock(pie->os);
+		retry_card(pie);
 		return;
 	}
 	if (pie->leave_ready && (pie->pending & (P_STOP | P_RESET | P_HOST_RESET)) == 0) {
@@ -986,36 +1142,11 @@ worker(void *arg)
 		}
 		if (!start_reset)
 			pie->retries++;
-		if (pie_sdio_generation(pie->function) == pie->generation)
-			error = pie_sdio_reset_card(pie->function);
-		settle = pie_sdio_generation(pie->function);
-		pie_sdio_release(pie->function);
+		error = reset_card(pie);
 		if (error != 0)
 			goto failed;
-		for (at = 0;; at++) {
-			rtw88_os_delay(RESET_WAIT_US);
-			error = pie_sdio_claim(pie->function);
-			if (error != 0)
-				goto failed;
-			if (pie_sdio_generation(pie->function) == settle)
-				break;
-			settle = pie_sdio_generation(pie->function);
-			pie_sdio_release(pie->function);
-			if (at == 2) {
-				error = EAGAIN;
-				goto failed;
-			}
-		}
-		error = initialize(pie);
-		if (error == 0 && !pie->interrupt_registered) {
-			error = pie_sdio_interrupt_register(pie->function, interrupt, pie);
-			pie->interrupt_registered = error == 0;
-		}
-		pie_sdio_release(pie->function);
 		purge_transmit(pie);
 		wipe(&key, sizeof(key));
-		if (error != 0)
-			goto failed;
 		if (start_reset) {
 			rtw88_os_lock(pie->os);
 			if (pie->desired_up)
@@ -1283,6 +1414,9 @@ active:
 		pie->fault_recovery = false;
 		pie->retries = 0;
 		pie->last_failure = 0;
+		pie->retrying = false;
+		pie->retry_step = 0;
+		pie->retry_at = 0;
 		recovered = true;
 	} else if (start_done && pie->faulted)
 		cancelled = true;
@@ -1298,10 +1432,17 @@ active:
 		purge_transmit(pie);
 	rtw88_os_lock(pie->os);
 	now = rtw88_os_now();
-	if (pie->up && !pie->faulted && now - pie->last_failure >= RECOVERY_WINDOW_NS)
+	if (pie->up && !pie->faulted && now - pie->last_failure >= RECOVERY_WINDOW_NS) {
 		pie->retries = 0;
+		settled = pie->retrying;
+		pie->retrying = false;
+		pie->retry_step = 0;
+		pie->retry_at = 0;
+	}
 	desired = pie->tx_count < TX_QUEUE_LOW && !pie->paused;
 	rtw88_os_unlock(pie->os);
+	if (settled)
+		rtw88_os_recovered();
 	if (desired)
 		pie80211_drv_tx_flow(pie->driver, 0);
 	return;
@@ -1336,16 +1477,16 @@ failed:
 		pie->pending &= P_COUNTRY;
 		wipe(&pie->key, sizeof(pie->key));
 		pie80211_drv_fault(pie->driver, 1);
+		if (new_fault) {
+			if (!pie->retrying || pie->retry_at == 0)
+				schedule_retry(pie, pie->last_failure);
+			new_fault = !pie->retrying;
+			pie->retrying = true;
+		}
 	}
 	rtw88_os_unlock(pie->os);
-	if (pie->faulted && pie_sdio_claim(pie->function) == 0) {
-		(void)rtw88_irq_mask(&pie->hw, 0);
-		if (pie->interrupt_registered) {
-			(void)pie_sdio_interrupt_unregister(pie->function);
-			pie->interrupt_registered = false;
-		}
-		pie_sdio_release(pie->function);
-	}
+	if (pie->faulted)
+		quiet_card(pie);
 	purge_transmit(pie);
 	if (new_fault)
 		rtw88_os_fault(stage, error != 0 ? error : pie->hw.error != 0 ? pie->hw.error : EIO);
@@ -1374,7 +1515,7 @@ rtw88_pie_new(struct pie_sdio_func *function, const struct rtw88_board_profile *
 	pie->country[0] = pie->country[1] = '0';
 	pie->pending_country[0] = pie->pending_country[1] = '0';
 	pie->hw.country[0] = pie->hw.country[1] = '0';
-	pie->hw.io = (struct rtw88_io){read_byte, write_byte, read_bytes, write_bytes, delay, function, 0, 512};
+	pie->hw.io = (struct rtw88_io){read_byte, write_byte, read_bytes, write_bytes, delay, pie, 0, 512};
 	return pie;
 }
 
@@ -1456,6 +1597,18 @@ rtw88_pie_attach(struct rtw88_pie *pie, int *error)
 }
 
 void
+rtw88_pie_attach_later(struct rtw88_pie *pie,
+    int (*done)(void *, struct pie80211_drv *, int), void *owner)
+{
+	rtw88_os_lock(pie->os);
+	pie->attach_done = done;
+	pie->attach_owner = owner;
+	pie->attach_pending = true;
+	rtw88_os_unlock(pie->os);
+	rtw88_os_kick(pie->os);
+}
+
+void
 rtw88_pie_delete(struct rtw88_pie *pie)
 {
 	if (pie == NULL)
@@ -1464,23 +1617,20 @@ rtw88_pie_delete(struct rtw88_pie *pie)
 	pie->closing = true;
 	pie->ready = false;
 	rtw88_os_unlock(pie->os);
+	rtw88_os_stop(pie->os);
 	if (pie->reset_registered)
 		(void)pie_sdio_reset_register(pie->function, NULL, NULL);
-	rtw88_os_stop(pie->os);
 	disconnect(pie);
 	if (pie->interrupt_registered && pie_sdio_claim(pie->function) == 0) {
 		(void)pie_sdio_interrupt_unregister(pie->function);
 		pie_sdio_release(pie->function);
 	}
 	if (pie->function_enabled && pie_sdio_claim(pie->function) == 0) {
-		if (pie->hw.error == 0) {
-			if (pie->leave_ready) {
-				(void)finish_leave(pie);
-				(void)rtw88_tx_quiesce(&pie->hw);
-			}
-			(void)rtw88_key_clear(&pie->hw);
-			(void)rtw88_power(&pie->hw, false);
+		if (pie->hw.error == 0 && pie->leave_ready && pie_sdio_generation(pie->function) != 0) {
+			(void)finish_leave(pie);
+			(void)rtw88_tx_quiesce(&pie->hw);
 		}
+		power_off(pie);
 		(void)pie_sdio_disable(pie->function);
 		pie_sdio_release(pie->function);
 	}
