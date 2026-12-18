@@ -1,3 +1,9 @@
+piewifi (7) blueberry-pie-os; urgency=medium
+
+  * Link the kexts with debug maps relative to the source tree.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 20:12:11 +0000
+
 piewifi (6) blueberry-pie-os; urgency=medium
 
   * pie-wifi watch restarts the RTL8821CS driver after a start error

@@ -34,6 +34,7 @@ SDKDIR := $(O)/sdk
 KEXT_SYSTEM_DIR := $(KERNEL_DEV)/usr/lib/blueberry-pie-os/kernel
 KEXT_SOCS := bcm2711 bcm2712 rk3566 h700
 KEXT_SDK := $(SDKDIR)
+KEXT_LDFLAGS := -Wl,-oso_prefix,$(CURDIR)/
 IONETWORKING_KEXT_DIR ?= $(KERNEL_DEV)/System/Library/Extensions
 IONETWORKING_CXXFLAGS := -D__PRIVATE_SPI__ -I$(CURDIR)/PIE80211Family/include \
 	-idirafter $(SDKDIR)/usr/include/kernel
