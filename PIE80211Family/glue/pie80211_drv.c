@@ -19,6 +19,7 @@ struct pie80211_drv {
 	struct ieee80211com d_ic;
 	struct ieee80211com *d_icp;
 	const struct pie80211_drv_ops *d_ops;
+	void (*d_reset_start)(void *);
 	const struct pie80211_fullmac_ops *d_fmops;
 	struct timeout d_fm_wd_to;
 	void *d_softc;
@@ -865,7 +866,8 @@ drv_start_task(void *arg)
 		return;
 	if (d->d_start_error != 0) {
 		printf("%s: the driver did not start: error %d\n", ifp->if_xname, d->d_start_error);
-		CLR(ifp->if_flags, IFF_UP);
+		if (d->d_reset_start == NULL)
+			CLR(ifp->if_flags, IFF_UP);
 		return;
 	}
 	SET(ifp->if_flags, IFF_RUNNING);
@@ -1116,6 +1118,8 @@ drv_attach_gated(void *arg)
 	ic = &d->d_ic;
 	d->d_icp = ic;
 	d->d_leave_cap = ISSET(desc->caps, PIE80211_DRV_CAP_TX_LEAVE);
+	if (ISSET(desc->caps, PIE80211_DRV_CAP_RESET_START))
+		d->d_reset_start = a->ops->reset_start;
 	ifp = &ic->ic_if;
 	strlcpy(ifp->if_xname, "wlan0", sizeof(ifp->if_xname));
 	ifp->if_softc = d;
@@ -1352,25 +1356,32 @@ pie80211_drv_set_host(struct pie80211_drv *d, const struct pie80211_drv_host *ho
 	d->d_host = *host;
 }
 
-int
-pie80211_drv_up(struct pie80211_drv *d)
+static int
+drv_up(struct pie80211_drv *d, void (*start)(void *))
 {
 	struct ifnet *ifp = &d->d_ic.ic_if;
 	int faulted;
 
-	if (d->d_fmops != NULL)
-		return drv_fm_up(d);
 	if (ISSET(ifp->if_flags, IFF_UP))
 		return 0;
 	pie80211_lock();
 	faulted = d->d_no_leave && d->d_faulted;
+	if (!faulted)
+		d->d_start_error = 0;
 	pie80211_unlock();
 	if (faulted)
 		return ENXIO;
 	SET(ifp->if_flags, IFF_UP);
-	d->d_start_error = 0;
-	d->d_ops->start(d->d_softc);
+	start(d->d_softc);
 	return 0;
+}
+
+int
+pie80211_drv_up(struct pie80211_drv *d)
+{
+	if (d->d_fmops != NULL)
+		return drv_fm_up(d);
+	return drv_up(d, d->d_ops->start);
 }
 
 void
@@ -1414,6 +1425,8 @@ pie80211_drv_down(struct pie80211_drv *d)
 	d->d_rate_kbps = 0;
 	if (!stopped)
 		d->d_ops->stop(d->d_softc);
+	task_del(systq, &d->d_start_task);
+	task_del(systq, &d->d_state_task);
 	task_del(systq, &d->d_fault_task);
 }
 
@@ -1443,6 +1456,8 @@ static const struct {
 	{ PIE80211_CMD_NODES, sizeof(struct pie80211_nodes), 0, 0 },
 	{ PIE80211_CMD_STATUS, sizeof(struct pie80211_status), 0, 0 },
 	{ PIE80211_CMD_COUNTRY, sizeof(struct pie80211_country), 1, 1 },
+	{ PIE80211_CMD_WATCH, sizeof(struct pie80211_watch), 0, 1 },
+	{ PIE80211_CMD_RECOVER, 0, 1, 1 },
 };
 
 int
@@ -1464,12 +1479,40 @@ pie80211_drv_cmdinfo(uint32_t cmd, size_t *len, int *set, int *root)
 int
 pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 {
+	struct pie80211_watch *watch;
 	struct pie80211_status *st;
 	const struct pie80211_country *c;
 	uint32_t rate;
 	int8_t rssi;
 	int error;
 
+	if (cmd == PIE80211_CMD_WATCH || cmd == PIE80211_CMD_RECOVER) {
+		if (d->d_reset_start == NULL)
+			return EOPNOTSUPP;
+		if (TAILQ_EMPTY(&d->d_ic.ic_ess))
+			return ENETDOWN;
+		if (cmd == PIE80211_CMD_WATCH) {
+			if (len != sizeof(*watch))
+				return EINVAL;
+			watch = data;
+			watch->state = (uint32_t)d->d_ic.ic_state;
+			watch->link_up = d->d_ic.ic_if.if_link_state == LINK_STATE_UP;
+			pie80211_lock();
+			watch->start_error = d->d_start_error;
+			pie80211_unlock();
+			return 0;
+		}
+		if (len != 0)
+			return EINVAL;
+		if (d->d_ic.ic_if.if_link_state == LINK_STATE_UP)
+			return EISCONN;
+		d->d_no_leave = 1;
+		pie80211_drv_down(d);
+		d->d_no_leave = 0;
+		task_del(systq, &d->d_restart_task);
+		task_del(systq, &d->d_rejoin_task);
+		return drv_up(d, d->d_reset_start);
+	}
 	if (cmd == PIE80211_CMD_COUNTRY) {
 		if (len != sizeof(*c))
 			return EINVAL;

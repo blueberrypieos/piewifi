@@ -62,6 +62,7 @@ struct pie80211_drv;
 #define PIE80211_DRV_CAP_TX_AMPDU		0x0010
 /* usage: retain TX_LEAVE through stop and bound its transmission attempt. */
 #define PIE80211_DRV_CAP_TX_LEAVE		0x0020
+#define PIE80211_DRV_CAP_RESET_START		0x0040
 
 struct pie80211_drv_chan {
 	uint16_t freq;
@@ -172,6 +173,8 @@ struct pie80211_drv_ops {
 	int (*set_country)(void *softc, const char code[2]);
 	/* usage: winsize zero stops this TID. Queue the change without sleeping. */
 	void (*set_ba)(void *softc, const struct pie80211_drv_ba *ba);
+	/* usage: queue a card reset and start after stop. */
+	void (*reset_start)(void *softc);
 };
 
 struct pie80211_drv *pie80211_drv_attach(const struct pie80211_drv_desc *desc,

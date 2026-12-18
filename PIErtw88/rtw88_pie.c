@@ -208,6 +208,9 @@ initialize(struct rtw88_pie *pie)
 	pie->hw.powered = false;
 	pie->hw.firmware_ready = false;
 	pie->hw.key_valid = false;
+	pie->hw.tx_free_valid = false;
+	memset(pie->tx_since, 0, sizeof(pie->tx_since));
+	pie->tx_drain_deadline = 0;
 	pie->media_connected = false;
 	pie->rate_mask = 0;
 	rtw88_os_lock(pie->os);
@@ -272,9 +275,8 @@ initialize(struct rtw88_pie *pie)
 }
 
 static void
-start(void *arg)
+start_card(struct rtw88_pie *pie, bool reset_start)
 {
-	struct rtw88_pie *pie = arg;
 	rtw88_os_lock(pie->os);
 	if (pie->faulted) {
 		if (pie80211_drv_start_is_automatic(pie->driver)) {
@@ -284,7 +286,14 @@ start(void *arg)
 		}
 		pie80211_drv_fault(pie->driver, 0);
 		pie->fault_recovery = true;
+	}
+	if (reset_start || pie->faulted) {
+		pie->paused = true;
 		pie->reset_on_start = true;
+		pie->epoch++;
+		pie->leave_ready = false;
+		pie->leave_generation = 0;
+		memset(pie->leave_frame, 0, sizeof(pie->leave_frame));
 		pie->pending &= P_COUNTRY;
 		wipe(&pie->key, sizeof(pie->key));
 	}
@@ -292,6 +301,18 @@ start(void *arg)
 	pie->pending |= P_START;
 	rtw88_os_unlock(pie->os);
 	rtw88_os_kick(pie->os);
+}
+
+static void
+start(void *arg)
+{
+	start_card(arg, false);
+}
+
+static void
+reset_start(void *arg)
+{
+	start_card(arg, true);
 }
 
 static void
@@ -405,7 +426,7 @@ transmit(void *arg, struct pie80211_mbuf *m, const struct pie80211_drv_tx *tx)
 		return EINVAL;
 	}
 	rtw88_os_lock(pie->os);
-	if (pie->closing || pie->faulted || !pie->desired_up ||
+	if (pie->closing || pie->faulted || !pie->desired_up || pie->reset_on_start ||
 	    (pie->paused && !(leave && pie->tx_draining)))
 		error = ENETDOWN;
 	else if (leave) {
@@ -517,7 +538,8 @@ set_country(void *arg, const char country[2])
 }
 
 static const struct pie80211_drv_ops operations = {
-	start, stop, set_state, set_key, delete_key, set_edca, transmit, set_country, set_ba
+	start, stop, set_state, set_key, delete_key, set_edca, transmit, set_country, set_ba,
+	reset_start
 };
 
 static void
@@ -772,16 +794,17 @@ static int
 tx_watch(struct rtw88_pie *pie, bool reopened)
 {
 	uint32_t pages[3];
-	uint64_t now = rtw88_os_now();
+	uint64_t now;
 	int32_t current, expected;
 	unsigned int field;
 	bool rebase;
 	int error, stalled = 0;
-	if (pie->tx_draining && now >= pie->tx_drain_deadline)
-		return ETIMEDOUT;
 	error = rtw88_tx_free(&pie->hw, pages);
 	if (error != 0)
 		return error;
+	now = rtw88_os_now();
+	if (pie->tx_draining && now >= pie->tx_drain_deadline)
+		return ETIMEDOUT;
 	rtw88_os_lock(pie->os);
 	rebase = reopened || pie->hw.tx_paused ||
 	    (pie->pending & (P_STOP | P_RESET | P_HOST_RESET)) != 0 ||
@@ -795,6 +818,7 @@ tx_watch(struct rtw88_pie *pie, bool reopened)
 			expected += pages_field(pie->tx_last, 3) - (int32_t)pie->hw.tx_used[3];
 		}
 		if (rebase || current > expected ||
+		    pages_field(pie->tx_last, field) >= pages_field(pie->tx_idle, field) ||
 		    pages_field(pages, field) >= pages_field(pie->tx_idle, field))
 			pie->tx_since[field] = now;
 		else if (now - pie->tx_since[field] >= TX_STALL_NS)
@@ -956,7 +980,9 @@ retry_card(struct rtw88_pie *pie)
 	} else if (error == 0)
 		error = reset_card(pie);
 	rtw88_os_lock(pie->os);
-	if (!pie->closing && pie->faulted && !pie->fault_recovery) {
+	if (error == 0 && pie->fault_recovery && pie->desired_up)
+		pie->reset_on_start = false;
+	else if (!pie->closing && pie->faulted && !pie->fault_recovery) {
 		if (error == 0) {
 			pie->faulted = false;
 			pie->reset_on_start = false;
@@ -1063,18 +1089,20 @@ worker(void *arg)
 		rtw88_os_unlock(pie->os);
 		return;
 	}
-	if (pie->reset_on_start && !pie->desired_up) {
-		pie->pending &= P_COUNTRY;
-		rtw88_os_unlock(pie->os);
-		return;
-	}
 	flags = pie->pending;
 	pie->pending &= P_COUNTRY;
 	stopping = (flags & P_STOP) != 0;
-	start_reset = pie->reset_on_start;
-	pie->reset_on_start = false;
-	if (start_reset)
+	start_reset = pie->reset_on_start && pie->desired_up;
+	if (pie->reset_on_start && !pie->desired_up) {
+		if (!stopping || !pie->up) {
+			rtw88_os_unlock(pie->os);
+			return;
+		}
+		flags = P_STOP;
+	} else if (start_reset) {
+		pie->reset_on_start = false;
 		flags |= P_RESET;
+	}
 	retries = pie->retries;
 	last_failure = pie->last_failure;
 	epoch = pie->epoch;
@@ -1097,7 +1125,7 @@ worker(void *arg)
 			publish(pie, epoch, key_epoch, key_generation, true, ENXIO, false, false, 0);
 		return;
 	}
-	if ((flags & (P_STATE | P_STOP)) != 0)
+	if (start_reset || (flags & (P_STATE | P_STOP)) != 0)
 		purge_transmit(pie);
 	error = pie_sdio_claim(pie->function);
 	if (error != 0) {
@@ -1147,11 +1175,15 @@ worker(void *arg)
 			goto failed;
 		purge_transmit(pie);
 		wipe(&key, sizeof(key));
+		rtw88_os_lock(pie->os);
+		if (pie->reset_on_start && pie->desired_up) {
+			pie->reset_on_start = false;
+			start_reset = true;
+		}
+		if (start_reset && pie->desired_up)
+			pie->pending |= P_START;
+		rtw88_os_unlock(pie->os);
 		if (start_reset) {
-			rtw88_os_lock(pie->os);
-			if (pie->desired_up)
-				pie->pending |= P_START;
-			rtw88_os_unlock(pie->os);
 			rtw88_os_kick(pie->os);
 			return;
 		}
@@ -1371,7 +1403,7 @@ worker(void *arg)
 	}
 active:
 	rtw88_os_lock(pie->os);
-	if (pie->up && !pie->tx_draining &&
+	if (pie->up && !pie->tx_draining && !pie->reset_on_start &&
 	    (pie->pending & (P_STOP | P_STATE | P_COUNTRY | P_RESET | P_HOST_RESET)) == 0)
 		pie->paused = false;
 	closing = pie->closing;
@@ -1450,6 +1482,12 @@ failed:
 	wipe(&key, sizeof(key));
 	rtw88_os_lock(pie->os);
 	stopping = stopping || !pie->desired_up || (pie->pending & P_STOP) != 0;
+	if (!stopping && epoch != pie->epoch && pie->reset_on_start &&
+	    (pie->pending & P_START) != 0) {
+		rtw88_os_unlock(pie->os);
+		defer_reset(pie, retries, last_failure);
+		return;
+	}
 	if (stopping) {
 		int stop_error = error != 0 ? error : pie->hw.error;
 		rtw88_os_unlock(pie->os);
@@ -1566,7 +1604,8 @@ rtw88_pie_attach(struct rtw88_pie *pie, int *error)
 	memset(&description, 0, sizeof(description));
 	memcpy(description.addr, pie->hw.mac, sizeof(description.addr));
 	description.caps = PIE80211_DRV_CAP_SHORT_PREAMBLE | PIE80211_DRV_CAP_SHORT_SLOT |
-	    PIE80211_DRV_CAP_HT | PIE80211_DRV_CAP_TX_AMPDU | PIE80211_DRV_CAP_TX_LEAVE;
+	    PIE80211_DRV_CAP_HT | PIE80211_DRV_CAP_TX_AMPDU | PIE80211_DRV_CAP_TX_LEAVE |
+	    PIE80211_DRV_CAP_RESET_START;
 	description.ht_cap = RTW88_HT_CAP_SMPS_DISABLED | RTW88_HT_CAP_SGI20;
 	description.ht_ampdu = RTW88_HT_AMPDU;
 	description.ht_mcs[0] = 0xff;

@@ -13,8 +13,8 @@ include common.mk
 PIE_CC ?= $(PIETOOLCHAIN)/toolchain/bin/cc
 HOSTCC ?= cc
 PW := $(O)/piewifi
-PW_SRCS := piewifi/pie-wifi.c piewifi/netfile.c
-PW_HDRS := piewifi/netfile.h PIE80211Family/include/pie80211/ioctl.h
+PW_SRCS := piewifi/pie-wifi.c piewifi/netfile.c piewifi/retry.c
+PW_HDRS := piewifi/netfile.h piewifi/retry.h PIE80211Family/include/pie80211/ioctl.h
 
 all: $(PW)/pie-wifi
 

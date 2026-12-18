@@ -451,7 +451,12 @@ test_open(void)
 	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_NODES, &len, &set, &root) == 0 && set == 0 && root == 0);
 	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_JOIN_LIST, &len, &set, &root) == 0 &&
 	    len == sizeof(struct pie80211_join_list) && set == 0 && root == 1);
-	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_COUNTRY + 1, &len, &set, &root) == EOPNOTSUPP);
+	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_WATCH, &len, &set, &root) == 0 &&
+	    len == sizeof(struct pie80211_watch) && set == 0 && root == 1);
+	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_RECOVER, &len, &set, &root) == 0 &&
+	    len == 0 && set == 1 && root == 1);
+	CHECK(pie80211_drv_cmdinfo(PIE80211_CMD_RECOVER + 1, &len, &set, &root) == EOPNOTSUPP);
+	CHECK(pie80211_drv_ioctl(fk.d, PIE80211_CMD_RECOVER, NULL, 0) == EOPNOTSUPP);
 	pie80211_drv_down(fk.d);
 	CHECK(fk.stopped == 1 && link_up == 0);
 	drain_tx();

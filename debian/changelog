@@ -1,3 +1,17 @@
+piewifi (6) blueberry-pie-os; urgency=medium
+
+  * pie-wifi watch restarts the RTL8821CS driver after a start error
+    and when the link stays down for 12 s. When each start succeeds,
+    the first requests come after 13, 27, 43 and 63 s. Then one comes
+    every 10 min. The schedule starts again when the link comes up.
+  * pie-wifi watch looks for WiFi interfaces every 5 s while fewer are
+    present than it watched before.
+  * On a restart request PIErtw88 resets the card, reloads the
+    firmware and rejoins. Overlapping requests can share a reset.
+    It times a transmit stall from the first busy page count.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 00:30:00 +0000
+
 piewifi (5) blueberry-pie-os; urgency=medium
 
   * After PIErtw88 gives up on a card that keeps failing, it resets the

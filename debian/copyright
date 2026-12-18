@@ -52,6 +52,8 @@ Files-Included:
  piewifi/netfile.c
  piewifi/netfile.h
  piewifi/pie-wifi.c
+ piewifi/retry.c
+ piewifi/retry.h
  regulatory/generate.py
  regulatory/rtw88_regulatory.c
  regulatory/rtw88_regulatory.h

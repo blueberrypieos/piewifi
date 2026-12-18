@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.Dd December 7, 2026
+.Dd December 18, 2026
 .Dt PIE-WIFI 8
 .Os
 .Sh NAME
@@ -141,7 +141,31 @@ appears, as
 does, and again when it comes back.
 What fails is tried again once a minute, the country and the networks
 each until the interface has them.
+While no WiFi interface is present, or fewer than it watched before,
+it looks for interfaces every 5 seconds and tries again at that pace.
+This goes on until as many WiFi interfaces are present as before.
 A failure is logged once, until it changes.
+.Pp
+On an enabled RTL8821CS interface with networks to join,
+.Cm watch
+requests a driver restart when the link stays down.
+It allows 12 seconds to join when the link goes down and after each
+accepted restart request.
+A start error ends the wait early.
+After this wait it adds a delay of 1, 2, 4 and then 8 seconds.
+When each start succeeds, the first requests come after 13, 27, 43 and
+63 seconds.
+Then it requests a restart every 10 minutes while the link stays down.
+When the link comes up the schedule starts again.
+The driver resets the card, reloads the firmware and scans again.
+Overlapping requests can share a reset.
+The first request after the link goes down, and its reason, go to the
+system log.
+.Pp
+.Cm watch
+checks each watched interface once a second while the link of such an
+interface is down, and every 10 seconds otherwise.
+.Pp
 .Cm watch
 runs until it is stopped, and logs to
 .Xr syslog 3 .

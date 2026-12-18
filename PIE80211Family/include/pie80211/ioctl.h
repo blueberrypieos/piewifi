@@ -15,6 +15,8 @@
 #define PIE80211_CMD_NODES		0x50570006
 #define PIE80211_CMD_STATUS		0x50570007
 #define PIE80211_CMD_COUNTRY		0x50570008
+#define PIE80211_CMD_WATCH		0x50570009
+#define PIE80211_CMD_RECOVER		0x5057000a
 
 #define PIE80211_SSID_MAX		32
 #define PIE80211_PSK_LEN		32
@@ -91,6 +93,12 @@ struct pie80211_status {
 
 struct pie80211_country {
 	char code[2];
+};
+
+struct pie80211_watch {
+	uint32_t state;
+	uint32_t link_up;
+	int32_t start_error;
 };
 
 #endif

@@ -46,6 +46,7 @@
 #include <openssl/evp.h>
 #include <pie80211/ioctl.h>
 #include "netfile.h"
+#include "retry.h"
 
 #define WIFI_DIR	"/var/db/wifi"
 #define NETWORKS	WIFI_DIR "/networks"
@@ -54,6 +55,8 @@
 #define COUNTRY_LOCK	2
 #define WATCH_LOCK	"/var/run/pie-wifi.watch"
 #define WATCH_MAX	16
+#define WATCH_BATCH	32
+#define WATCH_WAIT_MAX	60000
 #define WATCH_COUNTRY	1
 #define WATCH_NETWORKS	2
 #define IMPORT_KEPT	3
@@ -73,7 +76,7 @@ static int
 drv_on(const char *name, unsigned long cmd, void *data, size_t len, int set)
 {
 	struct ifdrv ifd;
-	int s, rc;
+	int s, rc, error;
 
 	memset(&ifd, 0, sizeof(ifd));
 	strlcpy(ifd.ifd_name, name, sizeof(ifd.ifd_name));
@@ -84,7 +87,9 @@ drv_on(const char *name, unsigned long cmd, void *data, size_t len, int set)
 	if (s < 0)
 		return -1;
 	rc = ioctl(s, set ? SIOCSDRVSPEC : SIOCGDRVSPEC, &ifd);
+	error = errno;
 	close(s);
+	errno = error;
 	return rc;
 }
 
@@ -584,13 +589,31 @@ kev_socket(void)
  */
 struct watched {
 	char name[IFNAMSIZ];
+	unsigned int index;
 	int done;
 	char said[2][160];
+	struct retry retry;
+};
+
+struct watch {
+	struct watched interfaces[WATCH_MAX];
+	unsigned int missing;
+	uint64_t scan_at;
+	uint64_t check_at;
 };
 
 static void
-kev_read(int s, struct watched w[WATCH_MAX])
+watch_drop(struct watch *watch, struct watched *w)
 {
+	if (w->index != 0)
+		watch->missing++;
+	memset(w, 0, sizeof(*w));
+}
+
+static int
+kev_read(int s, struct watch *watch)
+{
+	struct watched *w = watch->interfaces;
 	union {
 		struct kern_event_msg m;
 		uint8_t buf[1024];
@@ -598,19 +621,34 @@ kev_read(int s, struct watched w[WATCH_MAX])
 	const struct net_event_data *ev;
 	char name[IFNAMSIZ + 16];
 	ssize_t n;
-	int i;
+	int batch, i, changed = 0;
 
-	while ((n = recv(s, &in, sizeof(in), 0)) > 0) {
+	for (batch = 0; batch < WATCH_BATCH; batch++) {
+		n = recv(s, &in, sizeof(in), 0);
+		if (n <= 0)
+			break;
 		if (n < (ssize_t)(KEV_MSG_HEADER_SIZE + sizeof(*ev)) ||
 		    in.m.vendor_code != KEV_VENDOR_APPLE || in.m.kev_class != KEV_NETWORK_CLASS ||
-		    in.m.kev_subclass != KEV_DL_SUBCLASS || in.m.event_code != KEV_DL_IF_ATTACHED)
+		    in.m.kev_subclass != KEV_DL_SUBCLASS ||
+		    (in.m.event_code != KEV_DL_IF_ATTACHED && in.m.event_code != KEV_DL_IF_DETACHED &&
+		    in.m.event_code != KEV_DL_LINK_ON))
 			continue;
 		ev = (const struct net_event_data *)(const void *)in.m.event_data;
 		snprintf(name, sizeof(name), "%.*s%u", IFNAMSIZ, ev->if_name, ev->if_unit);
-		for (i = 0; i < WATCH_MAX; i++)
-			if (strcmp(w[i].name, name) == 0)
-				memset(&w[i], 0, sizeof(w[i]));
+		for (i = 0; i < WATCH_MAX; i++) {
+			if (strcmp(w[i].name, name) != 0)
+				continue;
+			if (in.m.event_code != KEV_DL_LINK_ON)
+				watch_drop(watch, &w[i]);
+			else if (!w[i].retry.unsupported) {
+				memset(&w[i].retry, 0, sizeof(w[i].retry));
+				w[i].retry.linked = 1;
+			}
+		}
+		if (in.m.event_code != KEV_DL_LINK_ON)
+			changed = 1;
 	}
+	return changed;
 }
 
 static void
@@ -659,26 +697,28 @@ watch_load(struct watched *w)
 			    r.refused, r.refused + r.loaded, strerror(r.push_error));
 		else {
 			w->done |= WATCH_NETWORKS;
+			memset(&w->retry, 0, sizeof(w->retry));
 			syslog(LOG_INFO, "%s: %zu networks loaded", w->name, r.loaded);
 		}
 	}
 	ifname = NULL;
 }
 
-static void
-watch_scan(struct watched w[WATCH_MAX])
+static int
+watch_scan(struct watch *watch, int *touched)
 {
+	struct watched *w = watch->interfaces;
 	struct if_nameindex *ifs, *p;
-	int i;
+	int i, done, found = 0;
 
 	ifs = if_nameindex();
 	if (ifs == NULL)
-		return;
+		return 0;
 	for (i = 0; i < WATCH_MAX; i++) {
 		for (p = ifs; p->if_index != 0 && strcmp(p->if_name, w[i].name) != 0; p++)
 			;
-		if (p->if_index == 0)
-			memset(&w[i], 0, sizeof(w[i]));
+		if (p->if_index == 0 || p->if_index != w[i].index)
+			watch_drop(watch, &w[i]);
 	}
 	for (p = ifs; p->if_index != 0; p++) {
 		for (i = 0; i < WATCH_MAX && strcmp(w[i].name, p->if_name) != 0; i++)
@@ -691,18 +731,82 @@ watch_scan(struct watched w[WATCH_MAX])
 			if (i == WATCH_MAX)
 				continue;
 			strlcpy(w[i].name, p->if_name, sizeof(w[i].name));
+			w[i].index = p->if_index;
+			if (watch->missing != 0)
+				watch->missing--;
+			*touched = 1;
 		}
-		if (w[i].done != (WATCH_COUNTRY | WATCH_NETWORKS))
+		found = 1;
+		done = w[i].done;
+		if (done != (WATCH_COUNTRY | WATCH_NETWORKS))
 			watch_load(&w[i]);
+		if (w[i].done != done)
+			*touched = 1;
 	}
 	if_freenameindex(ifs);
+	return found;
+}
+
+static uint64_t
+watch_now(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		err(1, "clock_gettime");
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void
+watch_step(struct watch *watch, int kev)
+{
+	struct watched *w = watch->interfaces;
+	struct pollfd pfd = { .fd = kev, .events = POLLIN };
+	uint64_t now, next;
+	unsigned int ifindex;
+	int i, found, ready, down, touched = 0;
+
+	if (kev_read(kev, watch) || watch_now() >= watch->scan_at) {
+		found = watch_scan(watch, &touched);
+		watch->scan_at = watch_now() + (found && watch->missing == 0 ? 60000 : 5000);
+		if (touched)
+			watch->check_at = 0;
+	}
+	now = watch_now();
+	if (now >= watch->check_at) {
+		down = 0;
+		for (i = 0; i < WATCH_MAX; i++) {
+			if (w[i].index == 0)
+				continue;
+			errno = 0;
+			ifindex = if_nametoindex(w[i].name);
+			if (ifindex == 0 && errno != ENXIO) {
+				down = 1;
+				continue;
+			}
+			if (ifindex != w[i].index) {
+				watch_drop(watch, &w[i]);
+				watch->scan_at = 0;
+				continue;
+			}
+			down |= retry_watch(&w[i].retry, w[i].name, now, drv_on);
+		}
+		watch->check_at = now + (down ? 1000 : 10000);
+	}
+	next = watch->check_at < watch->scan_at ? watch->check_at : watch->scan_at;
+	now = watch_now();
+	next = next > now ? next - now : 0;
+	if (next > WATCH_WAIT_MAX)
+		next = WATCH_WAIT_MAX;
+	ready = poll(&pfd, 1, (int)next);
+	if (ready < 0 || (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0))
+		sleep(1);
 }
 
 static int
 cmd_watch(void)
 {
-	struct watched w[WATCH_MAX];
-	struct pollfd pfd;
+	struct watch watch = {0};
 	int lock, kev;
 
 	signal(SIGHUP, SIG_IGN);
@@ -718,15 +822,8 @@ cmd_watch(void)
 	if (kev < 0)
 		err(1, "kernel event socket");
 	openlog("pie-wifi", LOG_PID, LOG_DAEMON);
-	memset(w, 0, sizeof(w));
-	pfd.fd = kev;
-	pfd.events = POLLIN;
-	for (;;) {
-		kev_read(kev, w);
-		watch_scan(w);
-		if (poll(&pfd, 1, 60000) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-			sleep(60);
-	}
+	for (;;)
+		watch_step(&watch, kev);
 }
 
 static int

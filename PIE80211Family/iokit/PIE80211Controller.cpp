@@ -24,6 +24,7 @@
 #pragma clang diagnostic pop
 
 #include <pie80211/driver.h>
+#include <pie80211/ioctl.h>
 #include <pie80211/family_xnu.h>
 
 #define PIE80211_OUTPUT_LEAD	64
@@ -351,6 +352,9 @@ PIE80211Controller::commandGated(void *target, void *cmd, void *data, void *len,
 
 	if (self->fDrv == NULL)
 		return ENXIO;
+	if (!self->fEnabled && ((uintptr_t)cmd == PIE80211_CMD_WATCH ||
+	    (uintptr_t)cmd == PIE80211_CMD_RECOVER))
+		return ENETDOWN;
 	return pie80211_drv_ioctl(self->fDrv, (uint32_t)(uintptr_t)cmd, data, (size_t)(uintptr_t)len);
 }
 
