@@ -1320,7 +1320,8 @@ worker(void *arg)
 			error = rtw88_rx_quiesce(&pie->hw, receive, pie);
 		if (error == 0 && state.state != PIE80211_DRV_S_INIT) {
 			error = policy_limit(pie, state.freq, &limit);
-			if (error == 0)
+			/* After the calibration of an authentication, the channel stays as it is until the station leaves. */
+			if (error == 0 && (state.state <= PIE80211_DRV_S_AUTH || pie->hw.freq != state.freq))
 				error = rtw88_phy_channel(&pie->hw, state.freq, limit);
 			if (error == 0 && state.state == PIE80211_DRV_S_AUTH)
 				error = rtw88_calibrate(&pie->hw);

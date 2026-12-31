@@ -18,6 +18,7 @@ struct retry {
 	unsigned int requests;
 	int linked;
 	int joining;
+	int found;	/* the driver has found a network since its start */
 	int logged;
 	int unsupported;
 };

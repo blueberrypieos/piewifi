@@ -9,6 +9,7 @@
  * Modified 2026-12-06: Pass the negotiated short guard interval to rate commands for PIE.
  * Modified 2026-12-06: Report a timeout when transmit queues do not drain on PIE.
  * Modified 2026-12-31: Leave group frames to net80211 and keep the group key slots of the chip empty.
+ * Modified 2026-12-31: Wait until the shared transmit pages are free as well.
  */
 #include <errno.h>
 #include <string.h>
@@ -526,17 +527,18 @@ int
 rtw88_tx_quiesce(struct rtw88_hw *hw)
 {
 	static const uint32_t queues[] = {REG_FIFOPAGE_INFO_1, REG_FIFOPAGE_INFO_2,
-	    REG_FIFOPAGE_INFO_3, REG_FIFOPAGE_INFO_4};
+	    REG_FIFOPAGE_INFO_3, REG_FIFOPAGE_INFO_4, REG_FIFOPAGE_INFO_5};
 	unsigned int at, retry;
 	bool empty;
-	for (retry = 0; retry < 5; retry++) {
+	/* Pages of each queue and of the shared pool: all in the low half, free ones in the high half. */
+	for (retry = 0; ; retry++) {
 		empty = true;
 		for (at = 0; at < sizeof(queues) / sizeof(queues[0]); at++)
 			if (rtw88_read16(hw, queues[at]) != rtw88_read16(hw, queues[at] + 2))
 				empty = false;
 		if (hw->error != 0)
 			return hw->error;
-		if (empty)
+		if (empty || retry == 5)
 			break;
 		rtw88_delay(hw, 20000);
 	}

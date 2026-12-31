@@ -38,6 +38,13 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 	}
 	if (r->join_by == 0)
 		r->join_by = now + (r->linked ? LOST_MS : JOIN_MS);
+	/* Joins that fail are the driver's to repeat. One that finds no network may be deaf. */
+	if (st.state >= PIE80211_STATE_AUTH && !r->linked && !r->found) {
+		r->found = 1;
+		r->join_by += LOST_MS - JOIN_MS;
+		if (r->join_by < now + JOIN_MS)
+			r->join_by = now + JOIN_MS;
+	}
 	if (st.start_error == 0 && now >= r->join_by && !r->joining && st.state >= PIE80211_STATE_AUTH) {
 		r->joining = 1;
 		r->join_by = now + JOIN_MS;
@@ -79,7 +86,7 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 		r->retry_at = r->requests >= FAST_REQUESTS ? now + SLOW_MS : now + r->delay * 1000;
 		return 1;
 	}
-	r->linked = r->joining = 0;
+	r->linked = r->joining = r->found = 0;
 	r->retry_at = 0;
 	r->join_by = now + JOIN_MS;
 	return 1;

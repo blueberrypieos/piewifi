@@ -1,3 +1,13 @@
+piewifi (11) blueberry-pie-os; urgency=medium
+
+  * PIErtw88 joins faster and more reliably after a change of the country,
+    a restart of the interface, or heavy sending.
+  * pie-wifi watch gives a driver that tries to join a network 30 seconds
+    before it restarts the driver.
+  * Set all receive counters of a group key.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 21:27:06 +0000
+
 piewifi (10) blueberry-pie-os; urgency=medium
 
   * PIEqwx tries the next access point of a network when one does not

@@ -1,0 +1,56 @@
+Description: Set all receive counters of a group key
+ A group key comes with the number of the last frame that was sent with
+ it. A key has a receive counter for each of the 16 traffic classes. The
+ number now goes into all of them, in message 3 of the 4-way handshake and
+ in message 1 of the group key handshake. It went into the first one.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-31
+
+--- a/src/openbsd-src/sys/net80211/ieee80211_pae_input.c
++++ b/src/openbsd-src/sys/net80211/ieee80211_pae_input.c
+@@ -17,6 +17,7 @@
+  */
+ /* Modified 2026-11-19: includes whose names xnu also has are quoted, to find PIE's headers. */
+ /* Modified 2026-12-28: a repeated message 1 of the 4-way handshake keeps the SNonce. */
++/* Modified 2026-12-31: the frame number of a group key is set for all its receive counters. */
+ 
+ /*
+  * This code implements the 4-Way Handshake and Group Key Handshake protocols
+@@ -590,6 +591,7 @@
+ 
+ 	if (gtk != NULL) {
+ 		u_int8_t kid;
++		int i;
+ 
+ 		/* check that key length matches that of group cipher */
+ 		keylen = ieee80211_cipher_keylen(ni->ni_rsngroupcipher);
+@@ -607,7 +609,8 @@
+ 			k->k_flags = IEEE80211_KEY_GROUP;
+ 			if (gtk[6] & (1 << 2))
+ 				k->k_flags |= IEEE80211_KEY_TX;
+-			k->k_rsc[0] = LE_READ_6(key->rsc);
++			for (i = 0; i < IEEE80211_NUM_TID; i++)
++				k->k_rsc[i] = LE_READ_6(key->rsc);
+ 			k->k_len = keylen;
+ 			memcpy(k->k_key, &gtk[8], k->k_len);
+ 			/* install the GTK */
+@@ -824,7 +827,7 @@
+ 	const u_int8_t *frm, *efrm;
+ 	const u_int8_t *gtk, *igtk;
+ 	u_int16_t info, kid, reason = 0;
+-	int keylen;
++	int i, keylen;
+ 
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode != IEEE80211_M_STA &&
+@@ -904,7 +907,8 @@
+ 		k->k_flags = IEEE80211_KEY_GROUP;
+ 		if (gtk[6] & (1 << 2))
+ 			k->k_flags |= IEEE80211_KEY_TX;
+-		k->k_rsc[0] = LE_READ_6(key->rsc);
++		for (i = 0; i < IEEE80211_NUM_TID; i++)
++			k->k_rsc[i] = LE_READ_6(key->rsc);
+ 		k->k_len = keylen;
+ 		memcpy(k->k_key, &gtk[8], k->k_len);
+ 		/* install the GTK */

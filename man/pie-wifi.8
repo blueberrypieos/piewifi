@@ -183,11 +183,13 @@ On an enabled RTL8821CS or RTL8733BU interface with networks to join,
 requests a driver restart when the link stays down.
 It allows 30 seconds to join when a link is lost, and 12 seconds at the
 start and after each accepted restart request.
+If the driver tries to join a network in these 12 seconds, it gets 30 as
+well.
 A join that is under way gets 12 seconds more.
 A start error ends the wait early.
 After this wait it adds a delay of 1, 2, 4 and then 8 seconds.
-When each start succeeds, the first requests come after 13, 27, 43 and
-63 seconds.
+When each start succeeds and the driver finds no network, the first
+requests come after 13, 27, 43 and 63 seconds.
 Then it requests a restart every 10 minutes while the link stays down, or
 every minute after a start error.
 When the link comes up the schedule starts again.
