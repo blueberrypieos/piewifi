@@ -18,6 +18,7 @@
 #define PIE80211_CMD_WATCH		0x50570009
 #define PIE80211_CMD_RECOVER		0x5057000a
 #define PIE80211_CMD_RECOVERY_STATUS	0x5057000b
+#define PIE80211_CMD_ADDRESS		0x5057000c
 
 #define PIE80211_SSID_MAX		32
 #define PIE80211_PSK_LEN		32
@@ -112,6 +113,11 @@ struct pie80211_recovery_status {
 
 struct pie80211_country {
 	char code[2];
+};
+
+/* usage: the address a driver made up and asks to store. */
+struct pie80211_address {
+	uint8_t bytes[6];
 };
 
 struct pie80211_watch {

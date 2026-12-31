@@ -16,6 +16,10 @@ debian/build/obj/patched/sys/crypto/sha2.h
 debian/build/obj/patched/sys/dev/ic/bwfm.c
 debian/build/obj/patched/sys/dev/ic/bwfmreg.h
 debian/build/obj/patched/sys/dev/ic/bwfmvar.h
+debian/build/obj/patched/sys/dev/ic/qwx.c
+debian/build/obj/patched/sys/dev/ic/qwxreg.h
+debian/build/obj/patched/sys/dev/ic/qwxvar.h
+debian/build/obj/patched/sys/dev/pci/if_qwx_pci.c
 debian/build/obj/patched/sys/dev/sdmmc/if_bwfm_sdio.c
 debian/build/obj/patched/sys/dev/sdmmc/if_bwfm_sdio.h
 debian/build/obj/patched/sys/kern/subr_tree.c

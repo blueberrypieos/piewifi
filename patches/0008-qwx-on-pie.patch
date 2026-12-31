@@ -1,0 +1,2773 @@
+Description: OpenBSD's qwx on PIE
+ qwx drives the QCA6390 through PIE's PCI interface and PIE80211Family.
+ OpenBSD has the chip's tables but does not match it yet; here it is the
+ only one matched.
+ The QCA6390's firmware has no second extended ready message, so the first
+ one marks the firmware ready; OpenBSD woke the waiter but left it waiting.
+ PIEqwx's compat headers give it OpenBSD's bus_dma, PCI, task and lock
+ calls. The rings are ordered against the chip's index words with barriers,
+ as they are not in the cache-coherent memory qwx assumes.
+ .
+ The QCA6390 starts a channel only once the access point is its peer, so the
+ peer is added first; a refused start is an error, not ignored. As the peer is
+ there from the authentication on, one without an answer is left in the usual
+ way, not with a restart of the firmware.
+ .
+ The country is the user's. It is sent to the firmware at each start, and
+ qwx waits for the channels that come back before it scans; the country
+ other networks announce is not used. Each start clears the channel list, so
+ none stay from another country. Only the first PHY's channels of the country
+ asked for are the answer; another one's are left out, and a refusal ends the
+ wait. A country set meanwhile is asked for next, and as many refusals after
+ that as there were earlier ones may be theirs. One that is set while a failed start is undone
+ starts it again.
+ A channel must lie in its rule with its whole width, 40 MHz included, and an
+ association offers 40 MHz only where the second channel may be used. A
+ channel whose rule forbids OFDM, as channel 14 in Japan, is used with 802.11b
+ only.
+ No channel transmits above the lower of the country's limit and
+ qwx_pie_txpower_dbm(); as OpenBSD has it, no limit reached the firmware.
+ Channels where the country forbids starting to transmit are scanned
+ passively.
+ A scan listens 150 ms on each channel, longer than the usual 102 ms between
+ beacons, so that one lost probe response does not hide an access point.
+ .
+ A chip that reports Atheros's generic address, as the QCA6390 of a phone
+ does, gets a random one, kept from then on.
+ .
+ The host interface's transfers are at most 16 KiB. WEP and management frame
+ protection are not offered. The driver's ioctl is left out, as the family
+ has its own. Detach frees the copy engine's rings, the transfer rings' maps
+ and buffers, and the crash dump's memory, which it left allocated.
+ PIE sets up the 32 messages again after a chip reset.
+ If the interface goes down during a start, the start is undone. A start
+ frees the messages that the last one left in the transfer ring, whose places
+ stayed taken.
+ A management frame takes its place before it is sent, as the send may sleep
+ for credits. A stop ends that wait, and the frame is not sent after it.
+ A new channel width in a beacon goes to the chip in a task, which can wait and
+ tries again after a failure.
+ The first MHI state and the data rings are checked for missed messages.
+ qwx sets up no monitor status rings. They are not polled, purged or given
+ an interrupt.
+ The link descriptor of a receive error is looked up in its bank, with bank and
+ address checked. The errors' buffers carry the chip's own return manager and
+ go back to its one radio.
+ The radio's rings start with cleared pointers, as after a stop their memory
+ still holds the old ones.
+ A shadow timer that a stop ends can start again.
+ A message for an endpoint that is not connected, and a completion without a
+ buffer, are dropped.
+ The blocks of registers that the chip places must lie in its mapping, and its
+ ring pointers must name an entry of the ring. Each pass over a ring ends after as
+ many entries as it can hold, and a stop flushes each ring with at most 16
+ passes.
+ Regulatory rules must lie in their event, a received frame with its padding in
+ its buffer, and a received buffer must belong to the chip's one radio. The
+ length checks of a message count its header.
+ Stop waiting if the firmware does not acknowledge a key removal.
+ Report chip and firmware startup and the first scan.
+ .
+ A key that the firmware does not take ends the join and is reported, as are
+ a firmware restart and one that fails. A join may end while a key is being
+ installed. The completion of a key command must name its access point, interface
+ and key index, and one command waits at a time, so the link opens only with
+ both keys installed. After an installation that timed out, the next completion
+ of its index is the late one, until the access point's peer is deleted. A
+ removal without an answer does not end the join. Where a pairwise and a group
+ key have the same index, the completion's flags tell them apart.
+ Frames left when the chip stops give back their node.
+ A command's buffer is freed when the chip has taken it, or at a stop. One
+ that is not sent is freed once, by the caller.
+ There is no background scan, as after a roam qwx uses software keys.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-31
+
+--- a/src/openbsd-src/sys/dev/ic/qwx.c
++++ b/src/openbsd-src/sys/dev/ic/qwx.c
+@@ -49,6 +49,36 @@
+  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
++/*
++ * Modified 2026-12-31: builds on PIE80211Family (PIE_PORT). Includes whose
++ * names xnu also has are quoted, to find PIE's headers. The family calls
++ * init and stop, not qwx_ioctl(). Barriers order the CPU's accesses to a
++ * ring and its pointers. The transmit power is limited. The country is the
++ * one the user sets, not one other networks announce. It is kept over a
++ * firmware start, and its channels replace all earlier ones.
++ * Monitor status rings are used only if they are set up. The link
++ * descriptors of receive errors are looked up in their bank, with the bank
++ * and address checked, and the buffers of the errors go back to the chip.
++ * Rings of the radio start with their pointers cleared. A stopped shadow
++ * timer can be started again. Messages for an endpoint that is not connected
++ * and receive completions without a buffer are dropped. The device's ring
++ * pointers must name an entry, and each pass over a ring ends. Regulatory
++ * rules and received frames must lie in their buffers, and a received buffer
++ * must belong to a radio there is. Only the channels of the country asked for
++ * are used, and no channel reaches beyond its rule or uses OFDM against it.
++ * Only its own completion ends a key command. A start during which the
++ * interface goes down is undone.
++ * A management frame takes its place before it is sent, and a stop ends the
++ * wait of commands for credits. An authentication without an answer is left
++ * without a restart. Frames left in the data ring give back their node.
++ * A task tells the device of a new channel width.
++ * Commands are freed when they are done, and at a stop. The caller alone
++ * frees one that is not sent. The flush of the rings at a stop has a limit.
++ * A scan listens 150 ms on each channel.
++ * Bound the waits for scans and key removal.
++ * Report the first scan. Keys that are not installed end the join, and a
++ * failed restart is reported.
++ */
+ 
+ /*
+  * Driver for Qualcomm Technologies 802.11ax chipset.
+@@ -56,32 +86,32 @@
+ 
+ #include "bpfilter.h"
+ 
+-#include <sys/types.h>
+-#include <sys/param.h>
+-#include <sys/device.h>
+-#include <sys/rwlock.h>
+-#include <sys/systm.h>
+-#include <sys/socket.h>
+-#include <sys/sockio.h>
++#include "sys/types.h"
++#include "sys/param.h"
++#include "sys/device.h"
++#include "sys/rwlock.h"
++#include "sys/systm.h"
++#include "sys/socket.h"
++#include "sys/sockio.h"
+ 
+-#include <sys/refcnt.h>
+-#include <sys/task.h>
++#include "sys/refcnt.h"
++#include "sys/task.h"
+ 
+-#include <machine/bus.h>
+-#include <machine/intr.h>
++#include "machine/bus.h"
++#include "machine/intr.h"
+ 
+ #ifdef __HAVE_FDT
+-#include <dev/ofw/openfirm.h>
++#include "dev/ofw/openfirm.h"
+ #endif
+ 
+ #if NBPFILTER > 0
+-#include <net/bpf.h>
++#include "net/bpf.h"
+ #endif
+-#include <net/if.h>
+-#include <net/if_media.h>
++#include "net/if.h"
++#include "net/if_media.h"
+ 
+-#include <netinet/in.h>
+-#include <netinet/if_ether.h>
++#include "netinet/in.h"
++#include "netinet/if_ether.h"
+ 
+ #include <net80211/ieee80211_var.h>
+ #include <net80211/ieee80211_radiotap.h>
+@@ -119,7 +149,9 @@
+ #include <dev/ic/qwxreg.h>
+ #include <dev/ic/qwxvar.h>
+ 
+-#ifdef QWX_DEBUG
++#if defined(QWX_DEBUG) && defined(PIE_PORT)
++uint32_t	qwx_debug = QWX_DEBUG;	/* the mask, from the build */
++#elif defined(QWX_DEBUG)
+ uint32_t	qwx_debug = 0
+ 		    | QWX_D_MISC
+ /*		    | QWX_D_MHI */
+@@ -175,6 +207,13 @@
+ int qwx_dp_rx_h_null_q_desc(struct qwx_softc *, struct qwx_rx_msdu *,
+     struct qwx_rx_msdu_list *);
+ 
++#ifdef PIE_PORT
++int qwx_pie_send_country(struct qwx_softc *);
++int qwx_wmi_send_set_current_country_cmd(struct qwx_softc *, int,
++    struct wmi_set_current_country_params *);
++int qwx_reg_update_chan_list(struct qwx_softc *, uint8_t);
++#endif
++
+ int qwx_scan(struct qwx_softc *, int);
+ void qwx_scan_abort(struct qwx_softc *);
+ int qwx_auth(struct qwx_softc *);
+@@ -232,12 +271,83 @@
+ 	}
+ }
+ 
++#ifdef PIE_PORT
++/* No completion is on its way: the firmware is new, or the peer is gone. */
++static void
++qwx_install_key_reset(struct qwx_softc *sc)
++{
++	sc->install_key_pairwise_used = 0;
++	sc->install_key_group_used = 0;
++	memset(sc->install_key_late, 0, sizeof(sc->install_key_late));
++}
++
++/*
++ * Give the firmware the country the user has set, and wait for the channels
++ * it allows there. Nothing is sent on the air before that. The user may set
++ * another one meanwhile.
++ */
++int
++qwx_pie_send_country(struct qwx_softc *sc)
++{
++	struct ieee80211_channel *chan;
++	struct wmi_set_current_country_params param;
++	char cc[2];
++	int error, i, n2, n5;
++
++	sc->sc_reg_late = 0;
++	do {
++		memcpy(cc, sc->sc_country, sizeof(cc));
++		sc->sc_country_new = 0;
++		if (cc[0] == '\0')
++			return 0;
++		if (!sc->hw_params.current_cc_support)
++			return ENOTSUP;
++		memset(&param, 0, sizeof(param));
++		memcpy(&param.alpha2, cc, sizeof(cc));
++		memcpy(sc->sc_country_sent, cc, sizeof(cc));
++		sc->sc_reg_wait = 1;
++		sc->sc_reg_error = 0;
++		error = qwx_wmi_send_set_current_country_cmd(sc, 0, &param);
++		while (error == 0 && sc->sc_reg_wait)
++			error = tsleep_nsec(&sc->sc_reg_wait, 0, "qwxcc",
++			    SEC_TO_NSEC(3));
++		if (error == 0)
++			error = sc->sc_reg_error;
++		if (error == 0)
++			error = qwx_reg_update_chan_list(sc,
++			    sc->pdevs[0].pdev_id);
++		if (error)
++			printf("%s: country %c%c was not set: error %d\n",
++			    sc->sc_dev.dv_xname, cc[0], cc[1], error);
++		sc->sc_reg_late++;
++	} while (memcmp(cc, sc->sc_country, sizeof(cc)) != 0);
++	if (error)
++		return error;
++
++	for (i = n2 = n5 = 0; i < nitems(sc->sc_ic.ic_channels); i++) {
++		chan = &sc->sc_ic.ic_channels[i];
++		if (chan->ic_flags == 0)
++			continue;
++		if (IEEE80211_IS_CHAN_2GHZ(chan))
++			n2++;
++		else
++			n5++;
++	}
++	printf("%s: country %c%c: %d channels at 2.4 GHz, %d at 5 GHz\n",
++	    sc->sc_dev.dv_xname, cc[0], cc[1], n2, n5);
++	return 0;
++}
++#endif
++
+ int
+ qwx_init(struct ifnet *ifp)
+ {
+ 	int error;
+ 	struct qwx_softc *sc = ifp->if_softc;
+ 	struct ieee80211com *ic = &sc->sc_ic;
++#ifdef PIE_PORT
++	const int attaching = !sc->attached;
++#endif
+ 	int s = splnet();
+ 
+ 	sc->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
+@@ -270,6 +380,10 @@
+ 	sc->ns_nstate = IEEE80211_S_INIT;
+ 	sc->scan.state = ATH11K_SCAN_IDLE;
+ 	sc->vdev_id_11d_scan = QWX_11D_INVALID_VDEV_ID;
++#ifdef PIE_PORT
++	memset(sc->sc_country_sent, 0, sizeof(sc->sc_country_sent));
++	qwx_install_key_reset(sc);
++#endif
+ 
+ 	memset(&sc->qrtr_server, 0, sizeof(sc->qrtr_server));
+ 	sc->qrtr_server.node = QRTR_NODE_BCAST;
+@@ -327,6 +441,13 @@
+ 			splx(s);
+ 			return error;
+ 		}
++#ifdef PIE_PORT
++		error = qwx_pie_send_country(sc);
++		if (error) {
++			splx(s);
++			return error;
++		}
++#endif
+ 
+ 		refcnt_init(&sc->task_refs);
+ 		ifq_clr_oactive(&ifp->if_snd);
+@@ -335,6 +456,17 @@
+ 		sc->ops.irq_enable(sc);
+ 		ieee80211_begin_scan(ifp);
+ 	}
++#ifdef PIE_PORT
++	else if (!attaching) {
++		/*
++		 * It was brought down meanwhile. qwx_stop() does not follow,
++		 * as it is not running.
++		 */
++		qwx_dp_stop_shadow_timers(sc);
++		qwx_ce_stop_shadow_timers(sc);
++		qwx_core_deinit(sc);
++	}
++#endif
+ 
+ 	splx(s);
+ 	return 0;
+@@ -413,6 +545,9 @@
+ 	qwx_del_task(sc, systq, &sc->setkey_task);
+ 	qwx_setkey_clear(sc);
+ 	qwx_del_task(sc, systq, &sc->ba_task);
++#ifdef PIE_PORT
++	qwx_del_task(sc, systq, &sc->updatechan_task);
++#endif
+ 	qwx_del_task(sc, systq, &sc->bgscan_task);
+ 	qwx_del_task(sc, systq, &sc->bgscan_done_task);
+ 	qwx_del_task(sc, systq, &sc->set_cc_task);
+@@ -432,8 +567,16 @@
+ 		if (tx_data->m) {
+ 			m_freem(tx_data->m);
+ 			tx_data->m = NULL;
++#ifdef PIE_PORT
++			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
++			tx_data->ni = NULL;
++#endif
+ 		}
+ 	}
++#ifdef PIE_PORT
++	txmgmt->queued = 0;
++	sc->qfullmsk &= ~(1U << QWX_MGMT_QUEUE_ID);
++#endif
+ }
+ 
+ void
+@@ -453,6 +596,9 @@
+ 	    ic->ic_bss->ni_port_valid)
+ 		qwx_mfp_leave(sc);
+ 
++#ifdef PIE_PORT
++	timeout_del(&sc->scan.timeout);
++#endif
+ 	timeout_del(&sc->mon_reap_timer);
+ 	qwx_dp_stop_shadow_timers(sc);
+ 	qwx_ce_stop_shadow_timers(sc);
+@@ -511,6 +657,10 @@
+ 	if (was_running)
+ 		clear_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+ 
++#ifdef PIE_PORT
++	sc->sc_stops++;
++	wakeup(&sc->htc.endpoint[sc->wmi.wmi[0].eid].tx_credits);
++#endif
+ 	/* free some DMA allocations and power off hardware */
+ 	qwx_core_deinit(sc);
+ 
+@@ -531,6 +681,7 @@
+ 	}
+ }
+ 
++#ifndef PIE_PORT
+ int
+ qwx_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+ {
+@@ -585,6 +736,7 @@
+ 
+ 	return err;
+ }
++#endif
+ 
+ int
+ qwx_tx(struct qwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
+@@ -652,6 +804,11 @@
+ 		return;
+ 
+ 	for (;;) {
++#ifdef PIE_PORT
++		/* A stop may have run while the last frame waited. */
++		if (!(ifp->if_flags & IFF_RUNNING))
++			break;
++#endif
+ 		/* why isn't this done per-queue? */
+ 		if (sc->qfullmsk != 0) {
+ 			ifq_set_oactive(&ifp->if_snd);
+@@ -788,6 +945,71 @@
+ 	qwx_queue_setkey_cmd(ic, ni, k, QWX_DEL_KEY);
+ }
+ 
++#ifdef PIE_PORT
++static void
++qwx_install_key_begin(struct qwx_softc *sc,
++    const struct wmi_vdev_install_key_arg *arg)
++{
++	rw_enter_write(&sc->install_key_rwl);
++	sc->install_key_vdev = arg->vdev_id;
++	sc->install_key_idx = arg->key_idx;
++	IEEE80211_ADDR_COPY(sc->install_key_addr, arg->macaddr);
++	sc->install_key_group = !!(arg->key_flags & WMI_KEY_GROUP);
++	if (arg->key_cipher != WMI_CIPHER_NONE) {
++		if (sc->install_key_group)
++			sc->install_key_group_used |= BIT(arg->key_idx);
++		else
++			sc->install_key_pairwise_used |= BIT(arg->key_idx);
++	}
++	sc->install_key_wait = 1;
++}
++
++static void
++qwx_install_key_end(struct qwx_softc *sc)
++{
++	sc->install_key_wait = 0;
++	rw_exit(&sc->install_key_rwl);
++}
++
++/*
++ * Does this completion end the command that waits? The firmware answers in
++ * the order of the commands, so after an installation that timed out the next
++ * completion of its index is the late one. Whether the firmware fills the flags is not
++ * known, so they decide only where a pairwise and a group key have had the
++ * same index, and the port must not open with one of them.
++ */
++static int
++qwx_install_key_match(struct qwx_softc *sc,
++    const struct wmi_vdev_install_key_complete_arg *arg)
++{
++	uint32_t bit;
++	int group = !!(arg->key_flags & WMI_KEY_GROUP);
++
++	if (arg->key_idx > WMI_MAX_KEY_INDEX)
++		return 0;
++	bit = BIT(arg->key_idx);
++	if (sc->install_key_late[arg->key_idx] > 0) {
++		sc->install_key_late[arg->key_idx]--;
++		return 0;
++	}
++	if (!sc->install_key_wait ||
++	    arg->vdev_id != sc->install_key_vdev ||
++	    arg->key_idx != sc->install_key_idx ||
++	    !IEEE80211_ADDR_EQ(arg->macaddr, sc->install_key_addr))
++		return 0;
++	if (group == sc->install_key_group)
++		return 1;
++	if (!sc->install_key_flags_logged) {
++		sc->install_key_flags_logged = 1;
++		printf("%s: the completion of a %s key has flags 0x%x\n",
++		    sc->sc_dev.dv_xname, sc->install_key_group ? "group" :
++		    "pairwise", arg->key_flags);
++	}
++	return !(sc->install_key_pairwise_used & sc->install_key_group_used &
++	    bit);
++}
++#endif
++
+ int
+ qwx_wmi_install_key_cmd(struct qwx_softc *sc, struct qwx_vif *arvif,
+     uint8_t *macaddr, struct ieee80211_key *k, uint32_t flags,
+@@ -849,10 +1071,13 @@
+ #endif
+ 	}
+ 
++#ifdef PIE_PORT
++	qwx_install_key_begin(sc, &arg);
++#endif
+ 	sc->install_key_done = 0;
+ 	ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
+ 	if (ret)
+-		return ret;
++		goto out;
+ 
+ 	while (!sc->install_key_done) {
+ 		ret = tsleep_nsec(&sc->install_key_done, 0, "qwxinstkey",
+@@ -860,11 +1085,22 @@
+ 		if (ret) {
+ 			printf("%s: install key timeout\n",
+ 			    sc->sc_dev.dv_xname);
+-			return -1;
++#ifdef PIE_PORT
++			/* The firmware may not answer the removal of no key. */
++			if (!delete_key && k->k_id <= WMI_MAX_KEY_INDEX)
++				sc->install_key_late[k->k_id]++;
++#endif
++			ret = -1;
++			goto out;
+ 		}
+ 	}
+ 
+-	return sc->install_key_status;
++	ret = sc->install_key_status;
++out:
++#ifdef PIE_PORT
++	qwx_install_key_end(sc);
++#endif
++	return ret;
+ }
+ 
+ enum hal_encrypt_type
+@@ -907,6 +1143,9 @@
+ 	uint32_t flags = 0;
+ 	const int want_keymask = (QWX_NODE_FLAG_HAVE_PAIRWISE_KEY |
+ 	    QWX_NODE_FLAG_HAVE_GROUP_KEY);
++#ifdef PIE_PORT
++	const unsigned int clears = sc->setkey_clears;
++#endif
+ 
+ 	peer = qwx_peer_find_by_id(sc, nq->peer_id);
+ 	if (peer == NULL)
+@@ -932,6 +1171,11 @@
+ 		    sc->sc_dev.dv_xname, ret);
+ 		return ret;
+ 	}
++#ifdef PIE_PORT
++	/* The link ended while its key was on the way. */
++	if (sc->setkey_clears != clears)
++		return 0;
++#endif
+ 
+ 	ret = qwx_dp_peer_rx_pn_replay_config(sc, arvif, ni, k, 0);
+ 	if (ret) {
+@@ -947,6 +1191,10 @@
+ 			printf("%s: failed to set vdev %d def key ID %d: %d\n",
+ 			    sc->sc_dev.dv_xname, arvif->vdev_id, k->k_id, ret);
+ 		}
++#ifdef PIE_PORT
++		if (sc->setkey_clears != clears)
++			return 0;
++#endif
+ 		nq->flags |= QWX_NODE_FLAG_HAVE_GROUP_KEY;
+ 	} else
+ 		nq->flags |= QWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
+@@ -973,7 +1221,9 @@
+ 	if (ret) {
+ 		printf("%s: deleting crypto key failed (%d)\n",
+ 		    sc->sc_dev.dv_xname, ret);
++#ifndef PIE_PORT
+ 		return ret;
++#endif
+ 	}
+ 
+ 	ret = qwx_dp_peer_rx_pn_replay_config(sc, arvif, ni, k, 1);
+@@ -997,12 +1247,23 @@
+ 	struct qwx_softc *sc = arg;
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct qwx_setkey_task_arg *a;
++#ifdef PIE_PORT
++	struct qwx_setkey_task_arg arg0;
++#endif
+ 	int err = 0, s = splnet();
+ 
+ 	while (sc->setkey_nkeys > 0) {
+ 		if (err || test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
+ 			break;
+ 		a = &sc->setkey_arg[sc->setkey_tail];
++#ifdef PIE_PORT
++		/* qwx_setkey_clear() may empty the queue during a command. */
++		arg0 = *a;
++		a = &arg0;
++		sc->setkey_tail = (sc->setkey_tail + 1) %
++		    nitems(sc->setkey_arg);
++		sc->setkey_nkeys--;
++#endif
+ 		KASSERT(a->cmd == QWX_ADD_KEY || a->cmd == QWX_DEL_KEY);
+ 		if (ic->ic_state == IEEE80211_S_RUN) {
+ 			if (a->cmd == QWX_ADD_KEY)
+@@ -1011,13 +1272,24 @@
+ 				err = qwx_del_sta_key(sc, a->ni, a->k);
+ 		}
+ 		ieee80211_release_node(ic, a->ni);
++#ifndef PIE_PORT
+ 		a->ni = NULL;
+ 		a->k = NULL;
+ 		sc->setkey_tail = (sc->setkey_tail + 1) %
+ 		    nitems(sc->setkey_arg);
+ 		sc->setkey_nkeys--;
++#endif
+ 	}
+ 
++#ifdef PIE_PORT
++	/* Without its keys the station would stay joined with no link. */
++	if (err && ic->ic_state == IEEE80211_S_RUN &&
++	    sc->ns_nstate == IEEE80211_S_RUN &&
++	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
++		qwx_pie_problem(&ic->ic_if, PIE80211_PROBLEM_KEY_INSTALL);
++		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
++	}
++#endif
+ 	refcnt_rele_wake(&sc->task_refs);
+ 	splx(s);
+ }
+@@ -1041,11 +1313,17 @@
+ 	for (k_id = 0; k_id <= WMI_MAX_KEY_INDEX; k_id++) {
+ 		arg.key_idx = k_id;
+ 
++#ifdef PIE_PORT
++		qwx_install_key_begin(sc, &arg);
++#endif
+ 		sc->install_key_done = 0;
+ 		ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
+ 		if (ret) {
+ 			printf("%s: delete key %d failed: error %d\n",
+ 			    sc->sc_dev.dv_xname, k_id, ret);
++#ifdef PIE_PORT
++			qwx_install_key_end(sc);
++#endif
+ 			continue;
+ 		}
+ 
+@@ -1055,8 +1333,15 @@
+ 			if (ret) {
+ 				printf("%s: delete key %d timeout\n",
+ 				    sc->sc_dev.dv_xname, k_id);
++#ifdef PIE_PORT
++				qwx_install_key_end(sc);
++				return;
++#endif
+ 			}
+ 		}
++#ifdef PIE_PORT
++		qwx_install_key_end(sc);
++#endif
+ 	}
+ }
+ 
+@@ -1098,6 +1383,9 @@
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct qwx_setkey_task_arg *a;
+ 
++#ifdef PIE_PORT
++	sc->setkey_clears++;
++#endif
+ 	while (sc->setkey_nkeys > 0) {
+ 		a = &sc->setkey_arg[sc->setkey_tail];
+ 		ieee80211_release_node(ic, a->ni);
+@@ -1132,6 +1420,9 @@
+ 		return 0;
+ 	if (ic->ic_state == IEEE80211_S_RUN) {
+ 		qwx_del_task(sc, systq, &sc->ba_task);
++#ifdef PIE_PORT
++		qwx_del_task(sc, systq, &sc->updatechan_task);
++#endif
+ 		qwx_del_task(sc, systq, &sc->setkey_task);
+ 		qwx_setkey_clear(sc);
+ 
+@@ -9505,6 +9796,18 @@
+ 	return (srng_config->max_size / srng_config->entry_size);
+ }
+ 
++/*
++ * The device's pointer into a ring. One that names no entry is not taken, as
++ * the loops over the entries would not end.
++ */
++static inline uint32_t
++qwx_hal_srng_valid_ptr(struct hal_srng *srng, uint32_t ptr, uint32_t last)
++{
++	if (ptr >= srng->ring_size || ptr % srng->entry_size != 0)
++		return last;
++	return ptr;
++}
++
+ uint32_t *
+ qwx_hal_srng_dst_get_next_entry(struct qwx_softc *sc, struct hal_srng *srng)
+ {
+@@ -9541,8 +9844,13 @@
+ 	tp = srng->u.dst_ring.tp;
+ 
+ 	if (sync_hw_ptr) {
+-		hp = *srng->u.dst_ring.hp_addr;
++		hp = qwx_hal_srng_valid_ptr(srng,
++		    *(volatile uint32_t *)srng->u.dst_ring.hp_addr,
++		    srng->u.dst_ring.cached_hp);
+ 		srng->u.dst_ring.cached_hp = hp;
++#ifdef PIE_PORT
++		qwx_pie_mb();
++#endif
+ 	} else {
+ 		hp = srng->u.dst_ring.cached_hp;
+ 	}
+@@ -9819,15 +10127,21 @@
+ 	lockdep_assert_held(&srng->lock);
+ #endif
+ 	if (srng->ring_dir == HAL_SRNG_DIR_SRC) {
+-		srng->u.src_ring.cached_tp =
+-			*(volatile uint32_t *)srng->u.src_ring.tp_addr;
++		srng->u.src_ring.cached_tp = qwx_hal_srng_valid_ptr(srng,
++		    *(volatile uint32_t *)srng->u.src_ring.tp_addr,
++		    srng->u.src_ring.cached_tp);
+ 	} else {
+-		srng->u.dst_ring.cached_hp =
+-			*(volatile uint32_t *)srng->u.dst_ring.hp_addr;
++		srng->u.dst_ring.cached_hp = qwx_hal_srng_valid_ptr(srng,
++		    *(volatile uint32_t *)srng->u.dst_ring.hp_addr,
++		    srng->u.dst_ring.cached_hp);
+ 
+ 		bus_dmamap_sync(sc->sc_dmat, QWX_DMA_MAP(sc->hal.rdpmem), 0,
+ 		    QWX_DMA_LEN(sc->hal.rdpmem), BUS_DMASYNC_POSTREAD);
+ 	}
++#ifdef PIE_PORT
++	/* The entries are read after the pointer that says they are there. */
++	qwx_pie_mb();
++#endif
+ }
+ 
+ void
+@@ -9836,6 +10150,10 @@
+ #ifdef notyet
+ 	lockdep_assert_held(&srng->lock);
+ #endif
++#ifdef PIE_PORT
++	/* The device sees the new pointer after all use of the entries. */
++	qwx_pie_mb();
++#endif
+ 	if (srng->flags & HAL_SRNG_FLAGS_LMAC_RING) {
+ 		/* For LMAC rings, ring pointer updates are done through FW and
+ 		 * hence written to a shared memory location that is read by FW
+@@ -10302,6 +10620,7 @@
+ 		return;
+ 
+ 	timeout_del(&update_timer->timer);
++	update_timer->started = 0;
+ }
+ 
+ void
+@@ -10943,6 +11262,10 @@
+ 		}
+ 
+ 		m_freem(tx_data->m);
++#ifdef PIE_PORT
++		if (tx_data->ni != NULL)
++			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
++#endif
+ 	}
+ 
+ 	free(tx_ring->data, M_DEVBUF,
+@@ -12261,8 +12584,10 @@
+ 
+ 	DNPRINTF(QWX_D_WMI, "%s: event service ready ext\n", __func__);
+ 
+-	if (!isset(sc->wmi.svc_map, WMI_TLV_SERVICE_EXT2_MSG))
++	if (!isset(sc->wmi.svc_map, WMI_TLV_SERVICE_EXT2_MSG)) {
++		sc->wmi.service_ready = 1;
+ 		wakeup(&sc->wmi.service_ready);
++	}
+ 
+ 	free(svc_rdy_ext.mac_phy_caps, M_DEVBUF,
+ 	    svc_rdy_ext.mac_phy_caps_size);
+@@ -12571,6 +12896,9 @@
+ 		   qwx_wmi_vdev_resp_print(status));
+ 	}
+ 
++#ifdef PIE_PORT
++	sc->vdev_start_status = status;
++#endif
+ 	sc->vdev_setup_done = 1;
+ 	wakeup(&sc->vdev_setup_done);
+ 
+@@ -12685,6 +13013,26 @@
+ 	}
+ }
+ 
++/*
++ * The rules behind an event's fixed part, or NULL if the event does not hold
++ * as many as it says.
++ */
++static void *
++qwx_wmi_reg_rules(struct mbuf *m, const void *ev, size_t ev_len,
++    uint32_t num_2ghz, uint32_t num_5ghz, size_t rule_size)
++{
++	const struct wmi_tlv *tlv = ev + ev_len;
++	size_t left = mtod(m, const uint8_t *) + m->m_pkthdr.len -
++	    (const uint8_t *)tlv;
++
++	if (left < sizeof(*tlv))
++		return NULL;
++	left = MIN(left - sizeof(*tlv), FIELD_GET(WMI_TLV_LEN, tlv->header));
++	if (((uint64_t)num_2ghz + num_5ghz) * rule_size > left)
++		return NULL;
++	return (void *)tlv->value;
++}
++
+ struct cur_reg_rule *
+ qwx_create_reg_rules_from_wmi(uint32_t num_reg_rules,
+     struct wmi_regulatory_rule_struct *wmi_reg_rule)
+@@ -12787,9 +13135,15 @@
+ 	    "%s: num_2ghz_reg_rules %d num_5ghz_reg_rules %d\n", __func__,
+ 	    num_2ghz_reg_rules, num_5ghz_reg_rules);
+ 
+-	wmi_reg_rule = (struct wmi_regulatory_rule_struct *)
+-	    ((uint8_t *)chan_list_event_hdr + sizeof(*chan_list_event_hdr)
+-	    + sizeof(struct wmi_tlv));
++	wmi_reg_rule = qwx_wmi_reg_rules(m, chan_list_event_hdr,
++	    sizeof(*chan_list_event_hdr), num_2ghz_reg_rules,
++	    num_5ghz_reg_rules, sizeof(*wmi_reg_rule));
++	if (wmi_reg_rule == NULL) {
++		printf("%s: event does not hold its %u and %u rules\n",
++		    __func__, num_2ghz_reg_rules, num_5ghz_reg_rules);
++		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
++		return EINVAL;
++	}
+ 
+ 	if (num_2ghz_reg_rules) {
+ 		reg_info->reg_rules_2ghz_ptr = qwx_create_reg_rules_from_wmi(
+@@ -12957,9 +13311,15 @@
+ 	    "%s: num_2ghz_reg_rules %d num_5ghz_reg_rules %d\n", __func__,
+ 	    num_2ghz_reg_rules, num_5ghz_reg_rules);
+ 
+-	wmi_reg_rule = (struct wmi_regulatory_ext_rule *)
+-	    ((uint8_t *)chan_list_event_hdr + sizeof(*chan_list_event_hdr)
+-	    + sizeof(struct wmi_tlv));
++	wmi_reg_rule = qwx_wmi_reg_rules(m, chan_list_event_hdr,
++	    sizeof(*chan_list_event_hdr), num_2ghz_reg_rules,
++	    num_5ghz_reg_rules, sizeof(*wmi_reg_rule));
++	if (wmi_reg_rule == NULL) {
++		printf("%s: event does not hold its %u and %u rules\n",
++		    __func__, num_2ghz_reg_rules, num_5ghz_reg_rules);
++		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
++		return EINVAL;
++	}
+ 
+ 	if (num_2ghz_reg_rules) {
+ 		reg_info->reg_rules_2ghz_ptr =
+@@ -13017,6 +13377,39 @@
+ 	return 0;
+ }
+ 
++#ifdef PIE_PORT
++/* A 40 MHz channel must lie in the rule as a whole. */
++static uint8_t
++qwx_reg_ht40(struct cur_reg_rule *rule, uint16_t freq)
++{
++	uint8_t ht40 = 0;
++
++	if ((rule->flags & (REGULATORY_CHAN_NO_HT40 |
++	    REGULATORY_CHAN_NO_OFDM)) || rule->max_bw < 40)
++		return 0;
++	if (freq + 30 <= rule->end_freq)
++		ht40 |= QWX_HT40_ABOVE;
++	if (freq - 30 >= rule->start_freq)
++		ht40 |= QWX_HT40_BELOW;
++	return ht40;
++}
++
++/* The access point's secondary channel, if the country allows its use. */
++static uint8_t
++qwx_reg_sco(struct qwx_softc *sc, struct ieee80211_node *ni, uint8_t sco)
++{
++	uint8_t ht40;
++
++	if (sco == IEEE80211_HTOP0_SCO_SCN)
++		return sco;
++	ht40 = sc->sc_reg_ht40[ieee80211_chan2ieee(&sc->sc_ic, ni->ni_chan)];
++	if ((sco == IEEE80211_HTOP0_SCO_SCA && !(ht40 & QWX_HT40_ABOVE)) ||
++	    (sco == IEEE80211_HTOP0_SCO_SCB && !(ht40 & QWX_HT40_BELOW)))
++		return IEEE80211_HTOP0_SCO_SCN;
++	return sco;
++}
++#endif
++
+ void
+ qwx_init_channels(struct qwx_softc *sc, struct cur_regulatory_info *reg_info)
+ {
+@@ -13026,6 +13419,15 @@
+ 	int i, chnum;
+ 	uint16_t freq;
+ 
++#ifdef PIE_PORT
++	/* A channel that only the last country allowed must not stay. */
++	for (i = 0; i < nitems(ic->ic_channels); i++) {
++		ic->ic_channels[i].ic_freq = 0;
++		ic->ic_channels[i].ic_flags = 0;
++	}
++	memset(sc->sc_reg_power, 0, sizeof(sc->sc_reg_power));
++	memset(sc->sc_reg_ht40, 0, sizeof(sc->sc_reg_ht40));
++#endif
+ 	for (i = 0; i < reg_info->num_2ghz_reg_rules; i++) {
+ 		rule = &reg_info->reg_rules_2ghz_ptr[i];
+ 		if (rule->start_freq < 2402 ||
+@@ -13044,8 +13446,12 @@
+ 			    "channel %u\n", __func__, freq, chnum);
+ 			continue;
+ 		}
+-		while (freq <= rule->end_freq && chnum <= 14) {
++		while (freq + 10 <= rule->end_freq && chnum <= 14) {
+ 			chan = &ic->ic_channels[chnum];
++#ifdef PIE_PORT
++			sc->sc_reg_power[chnum] = MIN(rule->reg_power, 30);
++			sc->sc_reg_ht40[chnum] = qwx_reg_ht40(rule, freq);
++#endif
+ 			if (rule->flags & REGULATORY_CHAN_DISABLED) {
+ 				chan->ic_freq = 0;
+ 				chan->ic_flags = 0;
+@@ -13056,8 +13462,19 @@
+ 				    IEEE80211_CHAN_DYN |
+ 				    IEEE80211_CHAN_2GHZ |
+ 				    IEEE80211_CHAN_HT;
++#ifdef PIE_PORT
++				if (rule->flags & REGULATORY_CHAN_NO_OFDM)
++					chan->ic_flags = IEEE80211_CHAN_B;
++				if (sc->sc_reg_ht40[chnum] != 0)
++#else
+ 				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
++#endif
+ 					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
++#ifdef PIE_PORT
++				if (rule->flags & REGULATORY_CHAN_NO_IR)
++					chan->ic_flags |=
++					    IEEE80211_CHAN_PASSIVE;
++#endif
+ 			}
+ 			chnum++;
+ 			freq = ieee80211_ieee2mhz(chnum, IEEE80211_CHAN_2GHZ);
+@@ -13082,9 +13499,13 @@
+ 			    "channel %u\n", __func__, freq, chnum);
+ 			continue;
+ 		}
+-		while (freq <= rule->end_freq && freq <= 5885 &&
++		while (freq + 10 <= rule->end_freq && freq <= 5885 &&
+ 		    chnum <= IEEE80211_CHAN_MAX) {
+ 			chan = &ic->ic_channels[chnum];
++#ifdef PIE_PORT
++			sc->sc_reg_power[chnum] = MIN(rule->reg_power, 30);
++			sc->sc_reg_ht40[chnum] = qwx_reg_ht40(rule, freq);
++#endif
+ 			if (rule->flags & (REGULATORY_CHAN_DISABLED |
+ 			    REGULATORY_CHAN_NO_OFDM)) {
+ 				chan->ic_freq = 0;
+@@ -13093,7 +13514,11 @@
+ 				chan->ic_freq = freq;
+ 				chan->ic_flags = IEEE80211_CHAN_A |
+ 				    IEEE80211_CHAN_HT;
++#ifdef PIE_PORT
++				if (sc->sc_reg_ht40[chnum] != 0)
++#else
+ 				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
++#endif
+ 					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
+ 				if (rule->flags & (REGULATORY_CHAN_RADAR |
+ 				    REGULATORY_CHAN_NO_IR |
+@@ -13134,6 +13559,10 @@
+ 		if (ic->ic_channels[i].ic_flags != 0)
+ 			return;
+ 	}
++#ifdef PIE_PORT
++	memset(sc->sc_reg_power, qwx_pie_txpower_dbm(),
++	    sizeof(sc->sc_reg_power));
++#endif
+ 
+ 	for (i = 0; i < sc->num_radios; i++)
+ 		supported_bands |= sc->pdevs[i].cap.supported_bands;
+@@ -13198,6 +13627,11 @@
+ 
+ 	DNPRINTF(QWX_D_WMI, "%s: event reg chan list id %d\n", __func__, id);
+ 
++#ifdef PIE_PORT
++	/* The first PHY's list is for the radio. The second PHY sends one too. */
++	if (reg_info->phy_id != 0)
++		goto mem_free;
++#endif
+ 	if (reg_info->status_code != REG_SET_CC_STATUS_PASS) {
+ 		/* In case of failure to set the requested ctry,
+ 		 * fw retains the current regd. We print a failure info
+@@ -13205,10 +13639,37 @@
+ 		 */
+ 		printf("%s: Failed to set the requested Country "
+ 		    "regulatory setting\n", __func__);
++#ifdef PIE_PORT
++		if (sc->sc_reg_wait && sc->sc_reg_late > 0) {
++			/* It does not say which country it refuses. */
++			sc->sc_reg_late--;
++		} else if (sc->sc_reg_wait) {
++			sc->sc_reg_error = EINVAL;
++			sc->sc_reg_wait = 0;
++			wakeup(&sc->sc_reg_wait);
++		}
++#endif
+ 		goto mem_free;
+ 	}
+ 
++#ifdef PIE_PORT
++	/* Once a country is asked for, only its own channels count. */
++	if (sc->sc_country_sent[0] != '\0' && memcmp(reg_info->alpha2,
++	    sc->sc_country_sent, sizeof(sc->sc_country_sent)) != 0) {
++		printf("%s: channels of country 0x%02x%02x left out, "
++		    "%c%c was asked for\n", sc->sc_dev.dv_xname,
++		    reg_info->alpha2[0], reg_info->alpha2[1],
++		    sc->sc_country_sent[0], sc->sc_country_sent[1]);
++		goto mem_free;
++	}
++#endif
+ 	qwx_init_channels(sc, reg_info);
++#ifdef PIE_PORT
++	if (sc->sc_reg_wait) {
++		sc->sc_reg_wait = 0;
++		wakeup(&sc->sc_reg_wait);
++	}
++#endif
+ #if 0
+ 	pdev_idx = reg_info->phy_id;
+ 
+@@ -13432,6 +13893,20 @@
+ 	}
+ }
+ 
++#ifdef PIE_PORT
++static void
++qwx_first_scan(struct qwx_softc *sc, int error)
++{
++	if (sc->sc_scan_reported)
++		return;
++	sc->sc_scan_reported = 1;
++	if (error)
++		printf("%s: first scan failed: %d\n", sc->sc_dev.dv_xname, error);
++	else
++		printf("%s: first scan complete\n", sc->sc_dev.dv_xname);
++}
++#endif
++
+ void
+ qwx_wmi_event_scan_completed(struct qwx_softc *sc)
+ {
+@@ -13554,6 +14029,11 @@
+ 		qwx_wmi_event_scan_started(sc);
+ 		break;
+ 	case WMI_SCAN_EVENT_COMPLETED:
++#ifdef PIE_PORT
++		if (sc->scan.state == ATH11K_SCAN_RUNNING)
++			qwx_first_scan(sc, scan_ev.reason ==
++			    WMI_SCAN_REASON_COMPLETED ? 0 : EIO);
++#endif
+ 		qwx_wmi_event_scan_completed(sc);
+ 		break;
+ 	case WMI_SCAN_EVENT_BSS_CHANNEL:
+@@ -13563,11 +14043,18 @@
+ 		qwx_wmi_event_scan_foreign_chan(sc, scan_ev.channel_freq);
+ 		break;
+ 	case WMI_SCAN_EVENT_START_FAILED:
++#ifdef PIE_PORT
++		qwx_first_scan(sc, EIO);
++#else
+ 		printf("%s: received scan start failure event\n",
+ 		    sc->sc_dev.dv_xname);
++#endif
+ 		qwx_wmi_event_scan_start_failed(sc);
+ 		break;
+ 	case WMI_SCAN_EVENT_DEQUEUED:
++#ifdef PIE_PORT
++		qwx_first_scan(sc, EIO);
++#endif
+ 		qwx_mac_scan_finish(sc);
+ 		break;
+ 	case WMI_SCAN_EVENT_PREEMPTED:
+@@ -14139,6 +14626,18 @@
+ 	    ether_sprintf((u_char *)install_key_compl.macaddr),
+ 	    install_key_compl.status);
+ 
++#ifdef PIE_PORT
++	if (!qwx_install_key_match(sc, &install_key_compl)) {
++		printf("%s: no command waits for the end of key %u of %s, "
++		    "vdev %u, flags 0x%x, status %u\n", sc->sc_dev.dv_xname,
++		    install_key_compl.key_idx,
++		    ether_sprintf((u_char *)install_key_compl.macaddr),
++		    install_key_compl.vdev_id, install_key_compl.key_flags,
++		    install_key_compl.status);
++		return;
++	}
++	sc->install_key_wait = 0;
++#endif
+ 	sc->install_key_status = 0;
+ 
+ 	if (install_key_compl.status !=
+@@ -14176,6 +14675,10 @@
+ 		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+ 		return EPROTO;
+ 	}
++#ifdef PIE_PORT
++	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
++	return 0;
++#endif
+ #if 0
+ 	spin_lock_bh(&ab->base_lock);
+ #endif
+@@ -14619,13 +15122,15 @@
+ 	if (ret) {
+ 		printf("%s: can't map mbuf (error %d)\n",
+ 		    sc->sc_dev.dv_xname, ret);
++#ifndef PIE_PORT
+ 		if (ret != ENOBUFS)
+ 			m_freem(m);
++#endif
+ 		goto err_credits;
+ 	}
+ 
+ 	DNPRINTF(QWX_D_HTC, "%s: tx mbuf %p eid %d paddr %lx\n",
+-	    __func__, m, tx_data->eid, tx_data->map->dm_segs[0].ds_addr);
++	    __func__, m, tx_data->eid, (unsigned long)tx_data->map->dm_segs[0].ds_addr);
+ #ifdef QWX_DEBUG
+ 	{
+ 		int i;
+@@ -14643,6 +15148,10 @@
+ 	if (ret)
+ 		goto err_unmap;
+ 
++#ifdef PIE_PORT
++	/* The completion frees it, or a stop. */
++	tx_data->m = m;
++#endif
+ 	return 0;
+ 
+ err_unmap:
+@@ -14739,7 +15248,9 @@
+ 
+ 	status = qwx_htc_send(htc, ATH11K_HTC_EP_0, m);
+ 	if (status) {
++#ifndef PIE_PORT
+ 		if (status != ENOBUFS)
++#endif
+ 			m_freem(m);
+ 		return status;
+ 	}
+@@ -16721,13 +17232,31 @@
+ 	m_freem(m);
+ }
+ 
++/* A link descriptor the chip names, or NULL if it is in none of the banks. */
++static void *
++qwx_dp_link_desc_va(struct qwx_softc *sc, uint64_t paddr, uint32_t desc_bank)
++{
++	struct dp_link_desc_bank *bank;
++
++	if (desc_bank < nitems(sc->dp.link_desc_banks)) {
++		bank = &sc->dp.link_desc_banks[desc_bank];
++		if (bank->mem != NULL && paddr >= bank->paddr &&
++		    paddr + sizeof(struct hal_rx_msdu_link) <=
++		    bank->paddr + bank->size)
++			return bank->vaddr + (paddr - bank->paddr);
++	}
++
++	printf("%s: invalid link descriptor 0x%llx in bank %u\n",
++	    sc->sc_dev.dv_xname, (unsigned long long)paddr, desc_bank);
++	return NULL;
++}
++
+ int
+ qwx_dp_process_rx_err(struct qwx_softc *sc, int purge)
+ {
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct ifnet *ifp = &ic->ic_if;
+ 	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
+-	struct dp_link_desc_bank *link_desc_banks;
+ 	enum hal_rx_buf_return_buf_manager rbm;
+ 	int tot_n_bufs_reaped, ret, i;
+ 	int n_bufs_reaped[MAX_RADIOS] = {0};
+@@ -16747,7 +17276,6 @@
+ 
+ 	dp = &sc->dp;
+ 	reo_except = &dp->reo_except_ring;
+-	link_desc_banks = dp->link_desc_banks;
+ 
+ 	srng = &sc->hal.srng_list[reo_except->ring_id];
+ #ifdef notyet
+@@ -16767,12 +17295,14 @@
+ 			    sc->sc_dev.dv_xname, ret);
+ 			continue;
+ 		}
+-		link_desc_va = link_desc_banks[desc_bank].vaddr +
+-		    (paddr - link_desc_banks[desc_bank].paddr);
++		link_desc_va = qwx_dp_link_desc_va(sc, paddr, desc_bank);
++		if (link_desc_va == NULL)
++			continue;
+ 		qwx_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
+ 		    msdu_cookies, &rbm);
+ 		if (rbm != HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST &&
+-		    rbm != HAL_RX_BUF_RBM_SW3_BM) {
++		    rbm != HAL_RX_BUF_RBM_SW3_BM &&
++		    rbm != sc->hw_params.hal_params->rx_buf_rbm) {
+ #if 0
+ 			ab->soc_stats.invalid_rbm++;
+ #endif
+@@ -16802,6 +17332,8 @@
+ 
+ 			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
+ 			    msdu_cookies[i]);
++			if (mac_id >= sc->num_radios)
++				continue;
+ 
+ 			qwx_dp_process_rx_err_buf(sc, desc, buf_id, drop);
+ 			n_bufs_reaped[mac_id]++;
+@@ -16832,7 +17364,8 @@
+ }
+ 
+ int
+-qwx_hal_wbm_desc_parse_err(void *desc, struct hal_rx_wbm_rel_info *rel_info)
++qwx_hal_wbm_desc_parse_err(struct qwx_softc *sc, void *desc,
++    struct hal_rx_wbm_rel_info *rel_info)
+ {
+ 	struct hal_wbm_release_ring *wbm_desc = desc;
+ 	enum hal_wbm_rel_desc_type type;
+@@ -16853,7 +17386,8 @@
+ 
+ 	ret_buf_mgr = FIELD_GET(BUFFER_ADDR_INFO1_RET_BUF_MGR,
+ 	    wbm_desc->buf_addr_info.info1);
+-	if (ret_buf_mgr != HAL_RX_BUF_RBM_SW3_BM) {
++	if (ret_buf_mgr != HAL_RX_BUF_RBM_SW3_BM &&
++	    ret_buf_mgr != sc->hw_params.hal_params->rx_buf_rbm) {
+ #if 0
+ 		ab->soc_stats.invalid_rbm++;
+ #endif
+@@ -17001,7 +17535,7 @@
+ 	qwx_hal_srng_access_begin(sc, srng);
+ 
+ 	while ((rx_desc = qwx_hal_srng_dst_get_next_entry(sc, srng))) {
+-		ret = qwx_hal_wbm_desc_parse_err(rx_desc, &err_info);
++		ret = qwx_hal_wbm_desc_parse_err(sc, rx_desc, &err_info);
+ 		if (ret) {
+ 			printf("%s: failed to parse rx error in wbm_rel "
+ 			    "ring desc %d\n", sc->sc_dev.dv_xname, ret);
+@@ -17011,7 +17545,7 @@
+ 		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
+ 
+-		if (mac_id >= MAX_RADIOS)
++		if (mac_id >= sc->num_radios)
+ 			continue;
+ 	
+ 		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+@@ -17738,7 +18272,8 @@
+ 		m_adj(msdu->m, hal_rx_desc_sz);
+ 		msdu->m->m_len = msdu->m->m_pkthdr.len = msdu_len;
+ 	} else if (!msdu->is_continuation) {
+-		if ((msdu_len + hal_rx_desc_sz) > DP_RX_BUFFER_SIZE) {
++		if ((msdu_len + hal_rx_desc_sz + l3_pad_bytes) >
++		    DP_RX_BUFFER_SIZE) {
+ #if 0
+ 			uint8_t *hdr_status;
+ 
+@@ -17866,7 +18401,7 @@
+ 	struct qwx_rx_msdu *msdu;
+ 	struct mbuf *m;
+ 	struct qwx_rx_data *rx_data;
+-	int total_msdu_reaped = 0;
++	int total_msdu_reaped = 0, entries = 0;
+ 	struct hal_srng *srng;
+ 	int done = 0;
+ 	int idx;
+@@ -17888,12 +18423,13 @@
+ 
+ 	while ((desc = (struct hal_reo_dest_ring *)
+ 	    qwx_hal_srng_dst_get_next_entry(sc, srng))) {
++		entries++;
+ 		cookie = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
+ 		    desc->buf_addr_info.info1);
+ 		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
+ 
+-		if (mac_id >= MAX_RADIOS)
++		if (mac_id >= sc->num_radios)
+ 			continue;
+ 
+ 		rx_ring = &pdev_dp->rx_refill_buf_ring;
+@@ -17952,7 +18488,8 @@
+ 	 * head pointer so that we can reap complete MPDU in the current
+ 	 * rx processing.
+ 	 */
+-	if (!done && qwx_hal_srng_dst_num_free(sc, srng, 1)) {
++	if (!done && entries < pdev_dp->rx_refill_buf_ring.bufs_max &&
++	    qwx_hal_srng_dst_num_free(sc, srng, 1)) {
+ 		qwx_hal_srng_access_end(sc, srng);
+ 		goto try_again;
+ 	}
+@@ -18064,6 +18601,10 @@
+ 	    mac_id);
+ 	rx_ring = &dp->rx_mon_status_refill_ring[srng_id];
+ 
++	/* The ring is not set up. */
++	if (rx_ring->refill_buf_ring.mem == NULL)
++		return 0;
++
+ 	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
+ #ifdef notyet
+ 	spin_lock_bh(&srng->lock);
+@@ -18292,7 +18833,6 @@
+ 	struct ifnet *ifp = &ic->ic_if;
+ 	struct dp_srng *err_ring;
+ 	struct dp_rxdma_ring *rx_ring;
+-	struct dp_link_desc_bank *link_desc_banks = sc->dp.link_desc_banks;
+ 	struct hal_srng *srng;
+ 	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
+ 	enum hal_rx_buf_return_buf_manager rbm;
+@@ -18312,6 +18852,10 @@
+ 	err_ring = &sc->pdev_dp.rxdma_err_dst_ring[srng_id];
+ 	rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+ 
++	/* The ring is not set up. */
++	if (err_ring->mem == NULL)
++		return 0;
++
+ 	srng = &sc->hal.srng_list[err_ring->ring_id];
+ #ifdef notyet
+ 	spin_lock_bh(&srng->lock);
+@@ -18328,8 +18872,9 @@
+ #if 0
+ 		ab->soc_stats.rxdma_error[rxdma_err_code]++;
+ #endif
+-		link_desc_va = link_desc_banks[desc_bank].vaddr +
+-		     (paddr - link_desc_banks[desc_bank].paddr);
++		link_desc_va = qwx_dp_link_desc_va(sc, paddr, desc_bank);
++		if (link_desc_va == NULL)
++			continue;
+ 		qwx_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
+ 		    msdu_cookies, &rbm);
+ 
+@@ -18359,7 +18904,8 @@
+ 	spin_unlock_bh(&srng->lock);
+ #endif
+ 	if (num_buf_freed && !purge)
+-		qwx_dp_rxbufs_replenish(sc, mac_id, rx_ring, num_buf_freed,
++		qwx_dp_rxbufs_replenish(sc, sc->pdev_dp.mac_id, rx_ring,
++		    num_buf_freed,
+ 		    sc->hw_params.hal_params->rx_buf_rbm);
+ 
+ 	ifp->if_ierrors += num_buf_freed;
+@@ -18820,6 +19366,9 @@
+ 	struct qwx_wmi_base *wmi_sc = wmi->wmi;
+ 	int ret = EOPNOTSUPP;
+ 	struct qwx_softc *sc = wmi_sc->sc;
++#ifdef PIE_PORT
++	const unsigned int stops = sc->sc_stops;
++#endif
+ #ifdef notyet
+ 	might_sleep();
+ #endif
+@@ -18830,6 +19379,10 @@
+ 		while (!ep->tx_credits) {
+ 			ret = tsleep_nsec(&ep->tx_credits, 0, "qwxtxcrd",
+ 			    SEC_TO_NSEC(3));
++#ifdef PIE_PORT
++			if (stops != sc->sc_stops)
++				return ESHUTDOWN;
++#endif
+ 			if (ret) {
+ 				printf("%s: tx credits timeout\n",
+ 				    sc->sc_dev.dv_xname);
+@@ -20455,7 +21008,9 @@
+ 
+ 	DNPRINTF(QWX_D_WMI, "%s: cmd mgmt tx send", __func__);
+ 
++#ifndef PIE_PORT
+ 	tx_data->m = frame;
++#endif
+ 	return 0;
+ }
+ 
+@@ -20975,42 +21530,54 @@
+ 	return ret;
+ }
+ 
++/*
++ * A device that adds entries all the time must not hold up a stop. What is
++ * left in a ring after so many passes is freed with its buffers.
++ */
++#define QWX_FLUSH_PASSES	16
++
+ void
+ qwx_flush_rx_rings(struct qwx_softc *sc)
+ {
+ 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
+-	int i, j, n;
++	int i, j, n, left;
+ 
++	left = QWX_FLUSH_PASSES;
+ 	do {
+ 		n = qwx_dp_process_rx_err(sc, 1);
+-	} while (n > 0);
++	} while (n > 0 && --left > 0);
+ 
++	left = QWX_FLUSH_PASSES;
+ 	do {
+ 		n = qwx_dp_rx_process_wbm_err(sc, 1);
+-	} while (n > 0);
++	} while (n > 0 && --left > 0);
+ 
++	left = QWX_FLUSH_PASSES;
+ 	do {
+ 		n = qwx_dp_process_reo_status(sc, 1);
+-	} while (n > 0);
++	} while (n > 0 && --left > 0);
+ 
+ 	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
++		left = QWX_FLUSH_PASSES;
+ 		do {
+ 			n = qwx_dp_process_rx(sc, i, 1);
+-		} while (n > 0);
++		} while (n > 0 && --left > 0);
+ 	}
+ 
+ 	for (i = 0; i < sc->num_radios; i++) {
+ 		for (j = 0; j < sc->hw_params.num_rxmda_per_pdev; j++) {
+ 			int mac_id = i * sc->hw_params.num_rxmda_per_pdev + j;
+ 
++			left = QWX_FLUSH_PASSES;
+ 			do {
+ 				n = qwx_dp_process_rxdma_err(sc, mac_id, 1);
+-			} while (n > 0);
++			} while (n > 0 && --left > 0);
++			left = QWX_FLUSH_PASSES;
+ 			do {
+ 				n = qwx_dp_rx_reap_mon_status_ring(sc,
+ 				    mac_id, &ml, 1);
+ 				ml_purge(&ml);
+-			} while (n > 0);
++			} while (n > 0 && --left > 0);
+ 		}
+ 	}
+ }
+@@ -22196,8 +22763,17 @@
+ 		}
+ 	}
+ 
+-	if (srng_config->lmac_ring)
++	if (srng_config->lmac_ring) {
++		/* Its pointers are in memory that outlives a stop. */
++		if (srng->ring_dir == HAL_SRNG_DIR_SRC) {
++			*srng->u.src_ring.hp_addr = 0;
++			*srng->u.src_ring.tp_addr = 0;
++		} else {
++			*srng->u.dst_ring.hp_addr = 0;
++			*srng->u.dst_ring.tp_addr = 0;
++		}
+ 		return ring_id;
++	}
+ 
+ 	qwx_hal_srng_hw_init(sc, srng);
+ 
+@@ -22278,9 +22854,11 @@
+ 	struct qwx_tx_data *tx_data;
+ 	struct mbuf *m;
+ 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
+-	int ret = 0;
++	int ret = 0, left = pipe->src_ring->nentries;
+ 
+-	while ((tx_data = qwx_ce_completed_send_next(pipe)) != NULL) {
++	/* The device may move its pointer on all the time. */
++	while (left-- > 0 &&
++	    (tx_data = qwx_ce_completed_send_next(pipe)) != NULL) {
+ 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 		m = tx_data->m;
+ 		tx_data->m = NULL;
+@@ -22391,7 +22969,8 @@
+ 				}
+ 				qwx_htc_process_credit_report(htc,
+ 				    record->credit_report,
+-				    record->hdr.len, src_eid);
++				    MIN(record->hdr.len,
++				    length - sizeof(record->hdr)), src_eid);
+ 				break;
+ 			default:
+ 				printf("%s: unhandled record: id:%d length:%d\n",
+@@ -22463,7 +23042,7 @@
+ 		goto out;
+ 	}
+ 
+-	if (m->m_pkthdr.len < payload_len) {
++	if (m->m_pkthdr.len < payload_len + sizeof(*hdr)) {
+ 		printf("%s: HTC Rx: insufficient length, got %d, "
+ 		    "expected %d\n", __func__, m->m_pkthdr.len, payload_len);
+ 		goto out;
+@@ -22562,6 +23141,12 @@
+ 
+ 	DNPRINTF(QWX_D_HTC, "%s: rx ep %d mbuf %p\n", __func__, eid, m);
+ 
++	if (ep->ep_ops.ep_rx_complete == NULL) {
++		printf("%s: HTC rx on unconnected ep %d\n",
++		    sc->sc_dev.dv_xname, eid);
++		goto out;
++	}
++
+ 	ep->ep_ops.ep_rx_complete(sc, m);
+ 
+ 	/* poll tx completion for interrupt disabled CE's */
+@@ -22616,6 +23201,35 @@
+ 			qwx_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
+ }
+ 
++#ifdef PIE_PORT
++/* A ring's contexts are one array, made when the ring is. */
++static void
++qwx_pie_ce_free_contexts(struct qwx_ce_pipe *pipe)
++{
++	struct qwx_softc *sc = pipe->sc;
++	struct qwx_tx_data *tx;
++	struct qwx_rx_data *rx;
++	int i;
++
++	if (pipe->src_ring && pipe->src_ring->per_transfer_context[0]) {
++		tx = pipe->src_ring->per_transfer_context[0];
++		for (i = 0; i < pipe->src_ring->nentries; i++) {
++			bus_dmamap_destroy(sc->sc_dmat, tx[i].map);
++			m_freem(tx[i].m);
++		}
++		free(tx, M_DEVBUF, pipe->src_ring->nentries * sizeof(*tx));
++	}
++	if (pipe->dest_ring && pipe->dest_ring->per_transfer_context[0]) {
++		rx = pipe->dest_ring->per_transfer_context[0];
++		for (i = 0; i < pipe->dest_ring->nentries; i++) {
++			bus_dmamap_destroy(sc->sc_dmat, rx[i].map);
++			m_freem(rx[i].m);
++		}
++		free(rx, M_DEVBUF, pipe->dest_ring->nentries * sizeof(*rx));
++	}
++}
++#endif
++
+ void
+ qwx_ce_free_pipes(struct qwx_softc *sc)
+ {
+@@ -22626,6 +23240,9 @@
+ 		pipe = &sc->ce.ce_pipe[i];
+ 		if (qwx_ce_need_shadow_fix(i))
+ 			qwx_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
++#ifdef PIE_PORT
++		qwx_pie_ce_free_contexts(pipe);
++#endif
+ 		if (pipe->src_ring) {
+ 			qwx_ce_free_ring(sc, pipe->src_ring);
+ 			pipe->src_ring = NULL;
+@@ -22671,6 +23288,10 @@
+ 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
+ 			}
+ 			free(txdata, M_DEVBUF, size);
++#ifdef PIE_PORT
++			memset(pipe->src_ring->per_transfer_context, 0,
++			    i * sizeof(void *));
++#endif
+ 			return ret;
+ 		}
+ 		pipe->src_ring->per_transfer_context[i] = ctx;
+@@ -22707,6 +23328,10 @@
+ 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
+ 			}
+ 			free(rxdata, M_DEVBUF, size);
++#ifdef PIE_PORT
++			memset(pipe->dest_ring->per_transfer_context, 0,
++			    i * sizeof(void *));
++#endif
+ 			return ret;
+ 		}
+ 		pipe->dest_ring->per_transfer_context[i] = ctx;
+@@ -22827,6 +23452,29 @@
+ 	}
+ }
+ 
++#ifdef PIE_PORT
++/* Messages that the device has not confirmed when it stops. */
++static void
++qwx_ce_tx_pipe_cleanup(struct qwx_ce_pipe *pipe)
++{
++	struct qwx_ce_ring *ring = pipe->src_ring;
++	struct qwx_tx_data *tx_data;
++	int i;
++
++	if (ring == NULL)
++		return;
++
++	for (i = 0; i < ring->nentries; i++) {
++		tx_data = ring->per_transfer_context[i];
++		if (tx_data == NULL || tx_data->m == NULL)
++			continue;
++		bus_dmamap_unload(pipe->sc->sc_dmat, tx_data->map);
++		m_freem(tx_data->m);
++		tx_data->m = NULL;
++	}
++}
++#endif
++
+ void
+ qwx_ce_shadow_config(struct qwx_softc *sc)
+ {
+@@ -22884,6 +23532,9 @@
+ 		/* Cleanup any src CE's which have interrupts disabled */
+ 		if (!test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
+ 			qwx_ce_poll_send_completed(sc, pipe_num);
++#ifdef PIE_PORT
++		qwx_ce_tx_pipe_cleanup(pipe);
++#endif
+ 	}
+ }
+ 
+@@ -23077,7 +23728,9 @@
+ 	hp = srng->u.src_ring.hp;
+ 
+ 	if (sync_hw_ptr) {
+-		tp = *srng->u.src_ring.tp_addr;
++		tp = qwx_hal_srng_valid_ptr(srng,
++		    *(volatile uint32_t *)srng->u.src_ring.tp_addr,
++		    srng->u.src_ring.cached_tp);
+ 		srng->u.src_ring.cached_tp = tp;
+ 	} else {
+ 		tp = srng->u.src_ring.cached_tp;
+@@ -23289,18 +23942,24 @@
+ 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
+ 	void *transfer_context;
+ 	unsigned int nbytes, max_nbytes;
+-	int ret = 0, err;
++	int ret = 0, err, left = pipe->dest_ring->nentries;
+ 
+-	while (qwx_ce_completed_recv_next(pipe, &transfer_context,
+-	    &nbytes) == 0) {
++	while (left-- > 0 && qwx_ce_completed_recv_next(pipe,
++	    &transfer_context, &nbytes) == 0) {
+ 		struct qwx_rx_data *rx_data = transfer_context;
+ 
+ 		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+ 		m = rx_data->m;
+ 		rx_data->m = NULL;
++		if (m == NULL) {
++			ifp->if_ierrors++;
++			continue;
++		}
+ 
+ 		max_nbytes = m->m_pkthdr.len;
+ 		if (nbytes == 0 || max_nbytes < nbytes) {
++			DNPRINTF(QWX_D_CE, "%s: rx ce pipe %d dropped, len %u of %u\n",
++			    __func__, pipe->pipe_num, nbytes, max_nbytes);
+ 			ifp->if_ierrors++;
+ 			m_freem(m);
+ 			continue;
+@@ -23577,8 +24236,16 @@
+ 		    channel->ic_flags);
+ 		ch->cfreq1 = ch->mhz;
+ 		ch->minpower = 0;
++#ifdef PIE_PORT
++		/* In units of half a dBm. */
++		ch->maxregpower = 2 * sc->sc_reg_power[
++		    ieee80211_chan2ieee(ic, channel)];
++		ch->maxpower = MIN(2 * qwx_pie_txpower_dbm(),
++		    ch->maxregpower);
++#else
+ 		ch->maxpower = 40; /* XXX from Linux debug trace */
+ 		ch->maxregpower = ch->maxpower; 
++#endif
+ 		ch->antennamax = 0;
+ 
+ 		switch (IFM_MODE(ic->ic_media.ifm_cur->ifm_media)) {
+@@ -23599,6 +24266,12 @@
+ 				ch->phy_mode = MODE_11NG_HT20;
+ 			break;
+ 		}
++#ifdef PIE_PORT
++		if (!IEEE80211_IS_CHAN_OFDM(channel)) {
++			ch->allow_ht = false;
++			ch->phy_mode = MODE_11B;
++		}
++#endif
+ #ifdef notyet
+ 		if (channel->band == NL80211_BAND_6GHZ &&
+ 		    cfg80211_channel_is_psc(channel))
+@@ -23641,7 +24314,11 @@
+ 	sc->free_vdev_map = (1U << (sc->num_radios * TARGET_NUM_VDEVS(sc))) - 1;
+ 
+ 	if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))
++#ifdef PIE_PORT
++		qwx_pie_choose_mac(sc->sc_ic.ic_myaddr, sc->mac_addr);
++#else
+ 		IEEE80211_ADDR_COPY(sc->sc_ic.ic_myaddr, sc->mac_addr);
++#endif
+ 
+ 	return 0;
+ }
+@@ -23690,7 +24367,11 @@
+ 	if (arvif->txpower <= 0)
+ 		return 0;
+ 
++#ifdef PIE_PORT
++	txpower = arvif->txpower;
++#else
+ 	txpower = MIN(txpower, arvif->txpower);
++#endif
+ 
+ 	if (txpower == -1)
+ 		return 0;
+@@ -24047,6 +24728,9 @@
+ 		    ieee80211_node_supports_ht_chan40(ic->ic_bss))
+ 			sco = ic->ic_bss->ni_htop0 &
+ 			    IEEE80211_HTOP0_SCO_MASK;
++#ifdef PIE_PORT
++		sco = qwx_reg_sco(sc, ic->ic_bss, sco);
++#endif
+ 		if (sco == IEEE80211_HTOP0_SCO_SCA) {
+ 			arg.channel.band_center_freq1 = chan->ic_freq + 10;
+ 			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+@@ -24060,14 +24744,25 @@
+ 			    MODE_11NA_HT20 : MODE_11NG_HT20;
+ 	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
+ 		arg.channel.mode = MODE_11A;
++#ifdef PIE_PORT
++	else if (!IEEE80211_IS_CHAN_OFDM(chan))
++		arg.channel.mode = MODE_11B;
++#endif
+ 	else if (ic->ic_bss->ni_flags & IEEE80211_NODE_ERP)
+ 		arg.channel.mode = MODE_11G;
+ 	else
+ 		arg.channel.mode = MODE_11B;
+ 
+ 	arg.channel.min_power = 0;
++#ifdef PIE_PORT
++	arg.channel.max_reg_power = sc->sc_reg_power[
++	    ieee80211_chan2ieee(ic, chan)];
++	arg.channel.max_power = MIN(qwx_pie_txpower_dbm(),
++	    arg.channel.max_reg_power);
++#else
+ 	arg.channel.max_power = 20; /* XXX */
+ 	arg.channel.max_reg_power = 20; /* XXX */
++#endif
+ 	arg.channel.max_antenna_gain = 0; /* XXX */
+ 
+ 	arg.pref_tx_streams = sc->num_tx_chains;
+@@ -24123,6 +24818,10 @@
+ 		    restart ? "restart" : "start", ret);
+ 		return ret;
+ 	}
++#ifdef PIE_PORT
++	if (sc->vdev_start_status != 0)
++		return EIO;
++#endif
+ 
+ 	if (!restart)
+ 		sc->num_started_vdevs++;
+@@ -24413,7 +25112,11 @@
+ 		goto err;
+ 	}
+ 
++#ifdef PIE_PORT
++	arvif->txpower = qwx_pie_txpower_dbm();
++#else
+ 	arvif->txpower = 40;
++#endif
+ 	ret = qwx_mac_txpower_recalc(sc, pdev);
+ 	if (ret)
+ 		goto err_peer_del;
+@@ -24483,6 +25186,24 @@
+ 	return 0;
+ }
+ 
++#ifdef PIE_PORT
++/* Start, and once more if a failed start is undone and has a new country. */
++int
++qwx_pie_bring_up(struct ifnet *ifp)
++{
++	struct qwx_softc *sc = ifp->if_softc;
++	int error;
++
++	do {
++		sc->sc_country_new = 0;
++		error = qwx_init(ifp);
++		if (error)
++			qwx_stop(ifp);
++	} while (error && sc->sc_country_new && (ifp->if_flags & IFF_UP));
++	return error;
++}
++#endif
++
+ void
+ qwx_init_task(void *arg)
+ {
+@@ -24504,7 +25225,12 @@
+ 		qwx_stop(ifp);
+ 
+ 	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP)
++#ifdef PIE_PORT
++		if (qwx_pie_bring_up(ifp) != 0)
++			qwx_pie_problem(ifp, PIE80211_PROBLEM_DRIVER);
++#else
+ 		qwx_init(ifp);
++#endif
+ 
+ 	rw_exit(&sc->ioctl_rwl);
+ 	splx(s);
+@@ -24525,6 +25251,10 @@
+ 	if (ar->regdom_set_by_user)
+ 		goto fin;
+ #endif
++#ifdef PIE_PORT
++	/* The country comes from the user, not from other networks. */
++	goto fin;
++#endif
+ 	if (sc->vdev_id_11d_scan != QWX_11D_INVALID_VDEV_ID)
+ 		goto fin;
+ 
+@@ -24709,6 +25439,9 @@
+ 	sc->num_peers--;
+ 	qwx_node_clear_peer_id(sc, peer);
+ 	free(peer, M_DEVBUF, sizeof(*peer));
++#ifdef PIE_PORT
++	qwx_install_key_reset(sc);
++#endif
+ 	return 0;
+ }
+ 
+@@ -25940,6 +26673,11 @@
+ 		return ENOSPC;
+ 	}
+ 
++#ifdef PIE_PORT
++	/* Frames may end in another order. One place is free at least. */
++	while (txmgmt->data[buf_id].m != NULL)
++		buf_id = (buf_id + 1) % nitems(txmgmt->data);
++#endif
+ 	tx_data = &txmgmt->data[buf_id];
+ 
+ 	wh = mtod(m, struct ieee80211_frame *);
+@@ -26000,6 +26738,27 @@
+ 		}
+ 	}
+ 
++#ifdef PIE_PORT
++	/* The send may sleep, so the frame takes its place first. */
++	tx_data->m = m;
++	tx_data->ni = ni;
++	txmgmt->cur = (buf_id + 1) % nitems(txmgmt->data);
++	txmgmt->queued++;
++	ret = qwx_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
++	if (ret) {
++		printf("%s: failed to send mgmt frame: %d\n",
++		    sc->sc_dev.dv_xname, ret);
++		/* A stop that ran meanwhile has freed the frame and node. */
++		if (tx_data->m != m)
++			return 0;
++		tx_data->m = NULL;
++		tx_data->ni = NULL;
++		if (--txmgmt->queued == 0)
++			wakeup(&txmgmt->queued);
++		m_freem(m);
++		goto err_unmap_buf;
++	}
++#else
+ 	ret = qwx_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
+ 	if (ret) {
+ 		printf("%s: failed to send mgmt frame: %d\n",
+@@ -26011,6 +26770,7 @@
+ 
+ 	txmgmt->cur = (txmgmt->cur + 1) % nitems(txmgmt->data);
+ 	txmgmt->queued++;
++#endif
+ 
+ 	if (txmgmt->queued >= nitems(txmgmt->data) - 1)
+ 		sc->qfullmsk |= (1U << QWX_MGMT_QUEUE_ID);
+@@ -26031,7 +26791,7 @@
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
+ 	else
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+-	arg->dwell_time_active = 50;
++	arg->dwell_time_active = 150;	/* Longer than a beacon interval. */
+ 	arg->dwell_time_active_2g = 0;
+ 	arg->dwell_time_passive = 150;
+ 	arg->dwell_time_active_6g = 40;
+@@ -26220,8 +26980,16 @@
+ #ifdef notyet
+ 	mutex_lock(&ar->conf_mutex);
+ #endif
++#ifdef PIE_PORT
++	if (sc->scan.state == ATH11K_SCAN_RUNNING &&
++	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
++		qwx_first_scan(sc, ETIMEDOUT);
++		task_add(systq, &sc->init_task);
++	}
++#else
+ 	printf("%s\n", __func__);
+ 	qwx_scan_abort(sc);
++#endif
+ #ifdef notyet
+ 	mutex_unlock(&ar->conf_mutex);
+ #endif
+@@ -26438,10 +27206,16 @@
+ 		if (IFM_MODE(ic->ic_media.ifm_cur->ifm_media) == IFM_AUTO)
+ 			ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
+ 	}
+-#if 0
+-	timeout_add_msec(&sc->scan.timeout, scan_timeout);
++#ifdef PIE_PORT
++	if (!ret && sc->scan.state == ATH11K_SCAN_RUNNING)
++		timeout_add_msec(&sc->scan.timeout, arg->max_scan_time +
++		    ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD);
+ #endif
+ exit:
++#ifdef PIE_PORT
++	if (ret)
++		qwx_first_scan(sc, ret);
++#endif
+ 	if (arg) {
+ 		free(arg->chan_list, M_DEVBUF,
+ 		    arg->num_chan * sizeof(*arg->chan_list));
+@@ -26785,11 +27559,29 @@
+ 	qwx_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
+ 	ni->ni_txrate = 0;
+ 
++#ifdef PIE_PORT
++	/* The QCA6390 refuses to start a vdev that has no BSS peer yet. */
++	ret = qwx_mac_station_add(sc, arvif, pdev->pdev_id, ni);
++	if (ret)
++		return ret;
++#endif
++
+ 	/* Start vdev. */
+ 	ret = qwx_mac_vdev_start(sc, arvif, pdev->pdev_id);
+ 	if (ret) {
++#ifdef PIE_PORT
++		struct ath11k_peer *peer;
++#endif
+ 		printf("%s: failed to start MAC for VDEV: %d\n",
+ 		    sc->sc_dev.dv_xname, arvif->vdev_id);
++#ifdef PIE_PORT
++		peer = qwx_peer_find_by_id(sc, ((struct qwx_node *)ni)->peer_id);
++		if (peer != NULL)
++			(void)qwx_mac_station_remove(sc, arvif, pdev->pdev_id,
++			    peer);
++		qwx_free_peers(sc);
++		sc->bss_peer_id = HAL_INVALID_PEERID;
++#endif
+ 		return ret;
+ 	}
+ 
+@@ -26799,7 +27591,13 @@
+ 	 */
+ 	qwx_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
+ 
++#ifdef PIE_PORT
++	/* qwx_deauth() finds the peer also if there is no association. */
++	sc->bss_peer_id = ((struct qwx_node *)ni)->peer_id;
++	return 0;
++#else
+ 	return qwx_mac_station_add(sc, arvif, pdev->pdev_id, ni);
++#endif
+ }
+ 
+ int
+@@ -26926,6 +27724,9 @@
+ 		if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+ 		    ieee80211_node_supports_ht_chan40(ni))
+ 			sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
++#ifdef PIE_PORT
++		sco = qwx_reg_sco(sc, ni, sco);
++#endif
+ 		if (sco == IEEE80211_HTOP0_SCO_SCA ||
+ 		    sco == IEEE80211_HTOP0_SCO_SCB)
+ 			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+@@ -26938,6 +27739,11 @@
+ 		phymode = MODE_UNKNOWN;
+ 		break;
+ 	}
++#ifdef PIE_PORT
++	/* The access point may offer more than the country allows here. */
++	if (!IEEE80211_IS_CHAN_OFDM(ni->ni_chan))
++		phymode = MODE_11B;
++#endif
+ 
+ 	DNPRINTF(QWX_D_MAC, "%s: peer %s phymode %s\n", __func__,
+ 	    ether_sprintf(ni->ni_macaddr), qwx_wmi_phymode_str(phymode));
+@@ -26995,11 +27801,18 @@
+ #endif
+ 	if ((ni->ni_flags & IEEE80211_NODE_HT) == 0)
+ 		return;
++#ifdef PIE_PORT
++	if (!IEEE80211_IS_CHAN_N(ni->ni_chan))
++		return;
++#endif
+ 
+ 	sco = IEEE80211_HTOP0_SCO_SCN;
+ 	if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+ 	    ieee80211_node_supports_ht_chan40(ni))
+ 		sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
++#ifdef PIE_PORT
++	sco = qwx_reg_sco(sc, ni, sco);
++#endif
+ 
+ 	arg->ht_flag = true;
+ 
+@@ -27123,6 +27936,9 @@
+ 	int ret;
+ 
+ 	old_phymode = nq->phymode;
++#ifdef PIE_PORT
++	memset(&peer_arg, 0, sizeof(peer_arg));
++#endif
+ 
+ 	qwx_peer_assoc_h_phymode(sc, ni, &peer_arg);
+ 	qwx_peer_assoc_h_ht(sc, arvif, ni, &peer_arg);
+@@ -27335,6 +28151,58 @@
+ 	    pdev_id, WMI_PEER_MIMO_PS_STATE, val);
+ }
+ 
++#ifdef PIE_PORT
++/* Does the device still use another width than the access point? */
++static int
++qwx_updatechan_pending(struct qwx_softc *sc)
++{
++	struct ieee80211_node *ni = sc->sc_ic.ic_bss;
++	struct peer_assoc_params peer_arg;
++
++	memset(&peer_arg, 0, sizeof(peer_arg));
++	qwx_peer_assoc_h_ht(sc, &sc->sc_vif, ni, &peer_arg);
++	return ((struct qwx_node *)ni)->chwidth != (peer_arg.bw_40 ?
++	    WMI_PEER_CHWIDTH_40MHZ : WMI_PEER_CHWIDTH_20MHZ);
++}
++
++/*
++ * A beacon tells of the new width, and its handler cannot wait for credits.
++ * No other beacon tells of it again, so what fails is tried again.
++ */
++void
++qwx_updatechan_task(void *arg)
++{
++	struct qwx_softc *sc = arg;
++	struct ieee80211com *ic = &sc->sc_ic;
++	int s = splnet();
++
++	if (ic->ic_state == IEEE80211_S_RUN &&
++	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
++		qwx_updatechan(ic);
++		if (ic->ic_state == IEEE80211_S_RUN &&
++		    sc->ns_nstate == IEEE80211_S_RUN &&
++		    qwx_updatechan_pending(sc)) {
++			tsleep_nsec(&sc->updatechan_task, 0, "qwxwidth",
++			    SEC_TO_NSEC(1));
++			if (ic->ic_state == IEEE80211_S_RUN &&
++			    sc->ns_nstate == IEEE80211_S_RUN)
++				qwx_add_task(sc, systq, &sc->updatechan_task);
++		}
++	}
++
++	refcnt_rele_wake(&sc->task_refs);
++	splx(s);
++}
++
++void
++qwx_pie_updatechan(struct ieee80211com *ic)
++{
++	struct qwx_softc *sc = ic->ic_if.if_softc;
++
++	qwx_add_task(sc, systq, &sc->updatechan_task);
++}
++#endif
++
+ int
+ qwx_assoc(struct qwx_softc *sc)
+ {
+@@ -27345,6 +28213,16 @@
+ 	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
+ 	struct peer_assoc_params peer_arg;
+ 	int ret;
++#ifdef PIE_PORT
++	uint8_t sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
++
++	/* The association request offers 40 MHz only where they are used. */
++	if (!IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) ||
++	    qwx_reg_sco(sc, ni, sco) != sco)
++		ic->ic_htcaps &= ~IEEE80211_HTCAP_CBW20_40;
++	else
++		ic->ic_htcaps |= IEEE80211_HTCAP_CBW20_40;
++#endif
+ #ifdef notyet
+ 	lockdep_assert_held(&ar->conf_mutex);
+ #endif
+@@ -27534,10 +28412,16 @@
+ 	task_set(&sc->newstate_task, qwx_newstate_task, sc);
+ 	task_set(&sc->setkey_task, qwx_setkey_task, sc);
+ 	task_set(&sc->ba_task, qwx_ba_task, sc);
++#ifdef PIE_PORT
++	task_set(&sc->updatechan_task, qwx_updatechan_task, sc);
++#endif
+ 	task_set(&sc->bgscan_task, qwx_bgscan_task, sc);
+ 	task_set(&sc->bgscan_done_task, qwx_bgscan_done_task, sc);
+ 	task_set(&sc->set_cc_task, qwx_set_cc_task, sc);
+ 	timeout_set_proc(&sc->scan.timeout, qwx_scan_timeout, sc);
++#ifdef PIE_PORT
++	rw_init(&sc->install_key_rwl, "qwxkey");
++#endif
+ #if NBPFILTER > 0
+ 	qwx_radiotap_attach(sc);
+ #endif
+--- a/src/openbsd-src/sys/dev/ic/qwxvar.h
++++ b/src/openbsd-src/sys/dev/ic/qwxvar.h
+@@ -32,6 +32,10 @@
+  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
++/*
++ * Modified 2026-12-31: country, channel power and first scan status on PIE.
++ * The address of a link descriptor bank is in bytes.
++ */
+ 
+ #ifdef QWX_DEBUG
+ #define DPRINTF(x...)		do { if (qwx_debug) printf(x); } while(0)
+@@ -1078,7 +1082,7 @@
+ 
+ struct dp_link_desc_bank {
+ 	struct qwx_dmamem *mem;
+-	caddr_t *vaddr;
++	caddr_t vaddr;
+ 	bus_addr_t paddr;
+ 	uint32_t size;
+ };
+@@ -1857,9 +1861,27 @@
+ 
+ 	int install_key_done;
+ 	int install_key_status;
++#ifdef PIE_PORT
++	/* One key command at a time, and the key its completion must name. */
++	struct rwlock install_key_rwl;
++	int install_key_wait;
++	uint32_t install_key_vdev;
++	uint32_t install_key_idx;
++	uint8_t install_key_addr[IEEE80211_ADDR_LEN];
++	int install_key_group;
++	int install_key_flags_logged;
++	/* By key index, since the peer was made. */
++	uint32_t install_key_pairwise_used;
++	uint32_t install_key_group_used;
++	unsigned int install_key_late[4];	/* installations timed out */
++	unsigned int setkey_clears;	/* times the link's keys were dropped */
++#endif
+ 
+ 	/* Task for firmware BlockAck setup/teardown and its arguments. */
+ 	struct task		ba_task;
++#ifdef PIE_PORT
++	struct task		updatechan_task;
++#endif
+ 	struct qwx_ba_task_data	ba_rx;
+ 
+ 	/* Task for firmware country code updates. */
+@@ -1936,6 +1958,9 @@
+ 	int				peer_mapped;
+ 	int				peer_delete_done;
+ 	int				vdev_setup_done;
++#ifdef PIE_PORT
++	uint32_t			vdev_start_status;
++#endif
+ 	int				peer_assoc_done;
+ 	int				bss_peer_id;
+ 
+@@ -1980,6 +2005,21 @@
+ 	struct timeout			 mon_reap_timer;
+ #define ATH11K_MON_TIMER_INTERVAL	10
+ 
++#ifdef PIE_PORT
++	int				sc_scan_reported;
++	unsigned int			sc_stops;	/* a command that waited is too late */
++	char				sc_country[2];	/* set by the user, or 0 */
++	int				sc_country_new;	/* set after the start took it */
++	char				sc_country_sent[2];	/* to this start of the firmware, or 0 */
++	int				sc_reg_wait;	/* its channels have not come */
++	int				sc_reg_error;	/* it was refused */
++	int				sc_reg_late;	/* refusals that may be earlier countries' */
++	uint8_t				sc_reg_power[IEEE80211_CHAN_MAX + 1];	/* dBm */
++	uint8_t				sc_reg_ht40[IEEE80211_CHAN_MAX + 1];
++#define QWX_HT40_ABOVE			0x01	/* the secondary channel may be */
++#define QWX_HT40_BELOW			0x02
++#endif
++
+ 	/* Provided by attachment driver: */
+ 	struct qwx_ops			ops;
+ 	bus_dma_tag_t			sc_dmat;
+@@ -2037,6 +2077,10 @@
+ void	qwx_bgscan_done(struct ieee80211com *,
+ 	    struct ieee80211_node_switch_bss_arg *, size_t);
+ void	qwx_updatechan(struct ieee80211com *);
++#ifdef PIE_PORT
++void	qwx_updatechan_task(void *);
++void	qwx_pie_updatechan(struct ieee80211com *);
++#endif
+ 
+ struct qwx_node {
+ 	struct ieee80211_node ni;
+--- a/src/openbsd-src/sys/dev/pci/if_qwx_pci.c
++++ b/src/openbsd-src/sys/dev/pci/if_qwx_pci.c
+@@ -49,33 +49,45 @@
+  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
++/*
++ * Modified 2026-12-31: builds on PIE80211Family (PIE_PORT). Includes whose
++ * names xnu also has are quoted, to find PIE's headers. MHI messages are
++ * at most 16 KiB, PIE's largest packet buffer. No WEP and no management
++ * frame protection, which the family does not have. PIE sets up MSI.
++ * Check for work when data interrupts are enabled. Report chip and firmware
++ * startup and a firmware restart. No background scan. No interrupts for
++ * the monitor status rings. A transfer event must name an entry with a
++ * buffer. The device's blocks of registers must lie in the mapping, and its
++ * ring pointers must name an entry. A start frees the messages that the last
++ * one left behind.
++ */
+ 
+ #include "bpfilter.h"
+ 
+-#include <sys/param.h>
+-#include <sys/mbuf.h>
+-#include <sys/lock.h>
+-#include <sys/socket.h>
+-#include <sys/systm.h>
+-#include <sys/malloc.h>
+-#include <sys/device.h>
+-#include <sys/endian.h>
++#include "sys/param.h"
++#include "sys/mbuf.h"
++#include "sys/lock.h"
++#include "sys/socket.h"
++#include "sys/systm.h"
++#include "sys/malloc.h"
++#include "sys/device.h"
++#include "sys/endian.h"
+ 
+-#include <machine/bus.h>
+-#include <machine/intr.h>
++#include "machine/bus.h"
++#include "machine/intr.h"
+ 
+-#include <net/if.h>
+-#include <net/if_media.h>
++#include "net/if.h"
++#include "net/if_media.h"
+ 
+-#include <netinet/in.h>
+-#include <netinet/if_ether.h>
++#include "netinet/in.h"
++#include "netinet/if_ether.h"
+ 
+ #include <net80211/ieee80211_var.h>
+ #include <net80211/ieee80211_radiotap.h>
+ 
+-#include <dev/pci/pcireg.h>
+-#include <dev/pci/pcivar.h>
+-#include <dev/pci/pcidevs.h>
++#include "dev/pci/pcireg.h"
++#include "dev/pci/pcivar.h"
++#include "dev/pci/pcidevs.h"
+ 
+ /* XXX linux porting goo */
+ #ifdef __LP64__
+@@ -96,14 +108,14 @@
+ #include <dev/ic/qwxreg.h>
+ #include <dev/ic/qwxvar.h>
+ 
+-#ifdef QWX_DEBUG 
++#if defined(QWX_DEBUG) && !defined(PIE_PORT)
+ /* Headers needed for RDDM dump */
+-#include <sys/namei.h>
+-#include <sys/pledge.h>
+-#include <sys/vnode.h>
+-#include <sys/fcntl.h>
+-#include <sys/stat.h>
+-#include <sys/proc.h>
++#include "sys/namei.h"
++#include "sys/pledge.h"
++#include "sys/vnode.h"
++#include "sys/fcntl.h"
++#include "sys/stat.h"
++#include "sys/proc.h"
+ #endif
+ 
+ #define ATH11K_PCI_IRQ_CE0_OFFSET	3
+@@ -269,7 +281,11 @@
+ 	struct mbuf	*m;
+ };
+ 
++#ifdef PIE_PORT
++#define QWX_PCI_XFER_MAX_DATA_SIZE	16384	/* PIE80211_MAXEXT */
++#else
+ #define QWX_PCI_XFER_MAX_DATA_SIZE	0xffff
++#endif
+ #define QWX_PCI_XFER_RING_MAX_ELEMENTS	64
+ 
+ struct qwx_pci_xfer_ring {
+@@ -454,7 +470,7 @@
+ int	qwx_mhi_fw_load_bhi(struct qwx_pci_softc *, uint8_t *, size_t);
+ int	qwx_mhi_fw_load_bhie(struct qwx_pci_softc *, uint8_t *, size_t);
+ void	qwx_rddm_prepare(struct qwx_pci_softc *);
+-#ifdef QWX_DEBUG
++#if defined(QWX_DEBUG) && !defined(PIE_PORT)
+ void	qwx_rddm_task(void *);
+ #endif
+ void *	qwx_pci_event_ring_get_elem(struct qwx_pci_event_ring *, uint64_t);
+@@ -517,11 +533,15 @@
+ #define PCI_PRODUCT_QUALCOMM_QCN9074	0x1104
+ 
+ static const struct pci_matchid qwx_pci_devices[] = {
++#if defined(PIE_PORT)
++	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCA6390 },
++#else
+ #if notyet
+ 	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCA6390 },
+ 	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCN9074 },
+ #endif
+ 	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCNFA765 }
++#endif
+ };
+ 
+ int
+@@ -850,7 +870,9 @@
+ 		printf("\n");
+ 		return;
+ 	}
++#ifndef PIE_PORT
+ 	printf(": %s\n", intrstr);
++#endif
+ 
+ 	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
+ 		int msivec;
+@@ -904,6 +926,11 @@
+ 		switch (soc_hw_version_major) {
+ 		case 2:
+ 			sc->sc_hw_rev = ATH11K_HW_QCA6390_HW20;
++#ifdef PIE_PORT
++			printf("%s: QCA6390 version %u.%u\n",
++			    sc->sc_dev.dv_xname, soc_hw_version_major,
++			    soc_hw_version_minor);
++#endif
+ 			break;
+ 		default:
+ 			printf(": unsupported QCA6390 SOC version: %d %d\n",
+@@ -1077,7 +1104,7 @@
+ 		goto err_irq_affinity_cleanup;
+ 	}
+ #endif
+-#ifdef QWX_DEBUG
++#if defined(QWX_DEBUG) && !defined(PIE_PORT)
+ 	task_set(&psc->rddm_task, qwx_rddm_task, psc);
+ #endif
+ 	ic->ic_phytype = IEEE80211_T_OFDM;	/* not only, but not used */
+@@ -1088,7 +1115,9 @@
+ 	ic->ic_caps =
+ 	    IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU | /* A-MPDU */
+ 	    IEEE80211_C_ADDBA_OFFLOAD | /* device sends ADDBA/DELBA frames */
++#ifndef PIE_PORT
+ 	    IEEE80211_C_WEP |		/* WEP */
++#endif
+ 	    IEEE80211_C_RSN |		/* WPA/RSN */
+ 	    IEEE80211_C_SCANALL |	/* device scans all channels at once */
+ 	    IEEE80211_C_SCANALLBAND |	/* device scans all bands at once */
+@@ -1096,8 +1125,10 @@
+ 	    IEEE80211_C_MONITOR |	/* monitor mode supported */
+ #endif
+ 	    IEEE80211_C_SHSLOT |	/* short slot time supported */
+-	    IEEE80211_C_SHPREAMBLE |	/* short preamble supported */
+-	    IEEE80211_C_MFP;		/* management frame protection */
++#ifndef PIE_PORT
++	    IEEE80211_C_MFP |		/* management frame protection */
++#endif
++	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
+ 
+ 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
+ 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
+@@ -1119,7 +1150,9 @@
+ 
+ 	ifp->if_softc = sc;
+ 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
++#ifndef PIE_PORT
+ 	ifp->if_ioctl = qwx_ioctl;
++#endif
+ 	ifp->if_start = qwx_start;
+ 	ifp->if_watchdog = qwx_watchdog;
+ 	memcpy(ifp->if_xname, sc->sc_dev.dv_xname, IFNAMSIZ);
+@@ -1135,7 +1168,11 @@
+ 	ic->ic_newstate = qwx_newstate;
+ 	ic->ic_set_key = qwx_set_key;
+ 	ic->ic_delete_key = qwx_delete_key;
++#ifdef PIE_PORT
++	ic->ic_updatechan = qwx_pie_updatechan;
++#else
+ 	ic->ic_updatechan = qwx_updatechan;
++#endif
+ #if 0
+ 	ic->ic_updateprot = qwx_updateprot;
+ 	ic->ic_updateslot = qwx_updateslot;
+@@ -1146,8 +1183,10 @@
+ 	ic->ic_ampdu_rx_stop = qwx_ampdu_rx_stop;
+ 	ic->ic_ampdu_tx_start = qwx_ampdu_tx_start;
+ 	ic->ic_ampdu_tx_stop = NULL;
++#ifndef PIE_PORT
+ 	ic->ic_bgscan_start = qwx_bgscan;
+ 	ic->ic_bgscan_done = qwx_bgscan_done;
++#endif
+ 
+ 	/*
+ 	 * We cannot read the MAC address without loading the
+@@ -1197,6 +1236,9 @@
+ 
+ 	qwx_detach(sc);
+ 	qwx_vif_free(sc);
++#ifdef PIE_PORT
++	qwx_ce_free_pipes(sc);
++#endif
+ 
+ 	qwx_pci_free_event_rings(psc);
+ 	qwx_pci_free_xfer_rings(psc);
+@@ -1217,6 +1259,13 @@
+ 		psc->cmd_ctxt = NULL;
+ 	}
+ 
++#ifdef PIE_PORT
++	if (psc->rddm_data) {
++		qwx_dmamem_free(sc->sc_dmat, psc->rddm_data);
++		qwx_dmamem_free(sc->sc_dmat, psc->rddm_vec);
++		psc->rddm_data = psc->rddm_vec = NULL;
++	}
++#endif
+ 	if (psc->amss_data) {
+ 		qwx_dmamem_free(sc->sc_dmat, psc->amss_data);
+ 		psc->amss_data = NULL;
+@@ -1248,6 +1297,17 @@
+ 
+ 	for (i = 0; i < nitems(psc->xfer_rings); i++) {
+ 		struct qwx_pci_xfer_ring *ring = &psc->xfer_rings[i];
++#ifdef PIE_PORT
++		int j;
++
++		for (j = 0; j < ring->num_elements; j++) {
++			struct qwx_xfer_data *xfer = &ring->data[j];
++
++			if (xfer->map)
++				bus_dmamap_destroy(sc->sc_dmat, xfer->map);
++			m_freem(xfer->m);
++		}
++#endif
+ 		if (ring->dmamem) {
+ 			qwx_dmamem_free(sc->sc_dmat, ring->dmamem);
+ 			ring->dmamem = NULL;
+@@ -1481,11 +1541,25 @@
+ 	return 0;
+ }
+ 
++#ifdef PIE_PORT
++/* The device gives some offsets itself. */
++static inline int
++qwx_pci_reg_valid(struct qwx_pci_softc *psc, uint32_t addr)
++{
++	return (addr & 3) == 0 && addr < psc->sc_mapsize &&
++	    psc->sc_mapsize - addr >= 4;
++}
++#endif
++
+ uint32_t
+ qwx_pci_read(struct qwx_softc *sc, uint32_t addr)
+ {
+ 	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
+ 
++#ifdef PIE_PORT
++	if (!qwx_pci_reg_valid(psc, addr))
++		return 0xffffffff;
++#endif
+ 	return (bus_space_read_4(psc->sc_st, psc->sc_sh, addr));
+ }
+ 
+@@ -1494,9 +1568,41 @@
+ {
+ 	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
+ 
++#ifdef PIE_PORT
++	if (!qwx_pci_reg_valid(psc, addr))
++		return;
++#endif
+ 	bus_space_write_4(psc->sc_st, psc->sc_sh, addr, val);
+ }
+ 
++#ifdef PIE_PORT
++/*
++ * The place of a block of registers, which the device gives. All of the
++ * block must lie in the mapping. A sum with QWX_PCI_NO_BLOCK does not.
++ */
++#define QWX_PCI_NO_BLOCK	0x80000000
++#define QWX_PCI_BHI_LEN		0x30	/* up to MHI_BHI_STATUS */
++#define QWX_PCI_BHIE_LEN	0x7c	/* up to MHI_BHIE_RXVECSTATUS_OFFS */
++#define QWX_PCI_CHDB_LEN	(8 * 128)
++#define QWX_PCI_ERDB_LEN	(8 * QWX_NUM_EVENT_CTX)
++
++static uint32_t
++qwx_pci_read_block(struct qwx_softc *sc, uint32_t addr, uint32_t len)
++{
++	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
++	uint32_t off = qwx_pci_read(sc, addr);
++
++	if ((off & 3) == 0 && psc->sc_mapsize <= QWX_PCI_NO_BLOCK &&
++	    off < psc->sc_mapsize && psc->sc_mapsize - off >= len)
++		return off;
++	printf("%s: register 0x%x gives an invalid place 0x%x\n",
++	    sc->sc_dev.dv_xname, addr, off);
++	return QWX_PCI_NO_BLOCK;
++}
++#else
++#define qwx_pci_read_block(sc, addr, len)	qwx_pci_read(sc, addr)
++#endif
++
+ void
+ qwx_pci_read_hw_version(struct qwx_softc *sc, uint32_t *major,
+     uint32_t *minor)
+@@ -1586,7 +1692,14 @@
+ 	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+ 		return;
+ 
++#ifdef PIE_PORT
++	for (int i = 0; i < nitems(sc->ext_irq_grp); i++) {
++		if (sc->ext_irq_grp[i].num_irq)
++			qwx_ext_intr(&sc->ext_irq_grp[i]);
++	}
++#else
+ 	DPRINTF("%s not implemented\n", __func__);
++#endif
+ }
+ 
+ void
+@@ -1659,9 +1772,11 @@
+ 		    sc->hw_params.ring_mask->rx_err[i] ||
+ 		    sc->hw_params.ring_mask->rx_wbm_rel[i] ||
+ 		    sc->hw_params.ring_mask->reo_status[i] ||
++#ifndef PIE_PORT	/* qwx sets up no monitor status rings. */
++		    sc->hw_params.ring_mask->rx_mon_status[i] ||
++#endif
+ 		    sc->hw_params.ring_mask->rxdma2host[i] ||
+-		    sc->hw_params.ring_mask->host2rxdma[i] ||
+-		    sc->hw_params.ring_mask->rx_mon_status[i]) {
++		    sc->hw_params.ring_mask->host2rxdma[i]) {
+ 			num_irq = 1;
+ 		}
+ 
+@@ -2137,6 +2252,7 @@
+ 	qwx_mhi_reset_device(sc, 0);
+ }
+ 
++#ifndef PIE_PORT
+ void
+ qwx_pci_msi_config(struct qwx_softc *sc, bool enable)
+ {
+@@ -2166,6 +2282,7 @@
+ {
+ 	qwx_pci_msi_config(sc, false);
+ }
++#endif
+ 
+ void
+ qwx_pci_aspm_disable(struct qwx_softc *sc)
+@@ -2214,7 +2331,16 @@
+ 	 */
+ 	qwx_pci_aspm_disable(sc);
+ 
++#ifdef PIE_PORT
++	error = qwx_pie_enable_msivec(psc->sc_tag, sc->num_msivec);
++	if (error) {
++		printf("%s: cannot restore messages: %d\n",
++		    sc->sc_dev.dv_xname, error);
++		return error;
++	}
++#else
+ 	qwx_pci_msi_enable(sc);
++#endif
+ 
+ 	error = qwx_mhi_start(psc);
+ 	if (error)
+@@ -2517,7 +2643,9 @@
+ 			    sc->sc_dev.dv_xname, state);
+ 	}
+ 
++#ifndef PIE_PORT
+ 	qwx_pci_msi_disable(sc);
++#endif
+ 
+ 	qwx_mhi_stop(sc);
+ 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
+@@ -2678,7 +2806,8 @@
+ 		return NULL;
+ 
+ 	offset = ptr - base;
+-	if (offset >= ring->size)
++	if (offset >= ring->size ||
++	    offset % sizeof(struct qwx_mhi_ring_element) != 0)
+ 		return NULL;
+ 
+ 	return QWX_DMA_KVA(ring->dmamem) + offset;
+@@ -2871,6 +3000,22 @@
+ 	chcfg |= MHI_CHAN_CTX_CHSTATE_ENABLED;
+ 	c->chcfg = htole32(chcfg);
+ 
++#ifdef PIE_PORT
++	/* Messages of the last start that the device never confirmed. */
++	if (ring->mhi_chan_direction == MHI_CHAN_TYPE_OUTBOUND) {
++		int i;
++
++		for (i = 0; i < ring->num_elements; i++) {
++			struct qwx_xfer_data *xfer = &ring->data[i];
++
++			if (xfer->m == NULL)
++				continue;
++			bus_dmamap_unload(sc->sc_dmat, xfer->map);
++			m_freem(xfer->m);
++			xfer->m = NULL;
++		}
++	}
++#endif
+ 	paddr = QWX_DMA_DVA(ring->dmamem);
+ 	ring->rp = ring->wp = paddr;
+ 	ring->queued = 0;
+@@ -2969,11 +3114,18 @@
+ 
+ 	qwx_mhi_init_dev_ctxt(psc);
+ 
+-	psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
++	psc->bhi_off = qwx_pci_read_block(sc, MHI_BHI_OFFSET,
++	    QWX_PCI_BHI_LEN);
+ 	DNPRINTF(QWX_D_MHI, "%s: BHI offset 0x%x\n", __func__, psc->bhi_off);
+ 
+-	psc->bhie_off = qwx_pci_read(sc, MHI_BHIE_OFFSET);
++	psc->bhie_off = qwx_pci_read_block(sc, MHI_BHIE_OFFSET,
++	    QWX_PCI_BHIE_LEN);
+ 	DNPRINTF(QWX_D_MHI, "%s: BHIE offset 0x%x\n", __func__, psc->bhie_off);
++#ifdef PIE_PORT
++	if (psc->bhi_off == QWX_PCI_NO_BLOCK ||
++	    psc->bhie_off == QWX_PCI_NO_BLOCK)
++		return EIO;
++#endif
+ 
+ 	/* Clean BHIE RX registers */
+ 	for (off = MHI_BHIE_RXVECADDR_LOW_OFFS;
+@@ -3022,6 +3174,10 @@
+ 
+ 	psc->bhi_ee = ee;
+ 	psc->mhi_state = state;
++#ifdef PIE_PORT
++	if (state == MHI_STATE_READY)
++		qwx_mhi_ready_state_transition(psc);
++#endif
+ 
+ #if notyet
+ 	/* Enable IRQs */
+@@ -3034,6 +3190,10 @@
+ 		if (ret)
+ 			return ret;
+ 
++#ifdef PIE_PORT
++		if (!sc->attached)
++			printf("%s: firmware loaded\n", sc->sc_dev.dv_xname);
++#endif
+ 		/* XXX without this delay starting the channels may fail */
+ 		delay(1000);
+ 		qwx_mhi_start_channels(psc);
+@@ -3081,7 +3241,8 @@
+ 			return ret;
+ 
+ 		if (psc->bhi_off == 0)
+-			psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
++			psc->bhi_off = qwx_pci_read_block(sc, MHI_BHI_OFFSET,
++			    QWX_PCI_BHI_LEN);
+ 
+ 		/* Device clear BHI INTVEC so re-program it. */
+ 		qwx_pci_write(sc, psc->bhi_off + MHI_BHI_INTVEC, 0x00);
+@@ -3324,7 +3485,7 @@
+ 	uint32_t reg;
+ 	int i;
+ 
+-	reg = qwx_pci_read(sc, MHI_CHDBOFF);
++	reg = qwx_pci_read_block(sc, MHI_CHDBOFF, QWX_PCI_CHDB_LEN);
+ 
+ 	/* Set device wake doorbell address. */
+ 	psc->wake_db = reg + 8 * MHI_DEV_WAKE_DB;
+@@ -3335,7 +3496,7 @@
+ 		ring->db_addr = reg + (8 * ring->mhi_chan_id);
+ 	}
+ 
+-	reg = qwx_pci_read(sc, MHI_ERDBOFF);
++	reg = qwx_pci_read_block(sc, MHI_ERDBOFF, QWX_PCI_ERDB_LEN);
+ 	/* Set doorbell address for each event ring. */
+ 	for (i = 0; i < nitems(psc->event_rings); i++) {
+ 		struct qwx_pci_event_ring *ring = &psc->event_rings[i];
+@@ -3608,7 +3769,7 @@
+ 	psc->rddm_vec = vec_adm;
+ }
+ 
+-#ifdef QWX_DEBUG
++#if defined(QWX_DEBUG) && !defined(PIE_PORT)
+ void
+ qwx_rddm_task(void *arg)
+ {
+@@ -3900,7 +4061,8 @@
+ 	DNPRINTF(QWX_D_MHI, "%s: device wp=0x%llx\n", __func__, wp);
+ 
+ 	base = QWX_DMA_DVA(ring->dmamem);
+-	if (ring->rp == rp || rp < base || rp >= base + ring->size)
++	if (ring->rp == rp || rp < base || rp >= base + ring->size ||
++	    (rp - base) % sizeof(*e) != 0)
+ 		return 0;
+ 	if (wp < base || wp >= base + ring->size)
+ 		return 0;
+@@ -3995,7 +4157,8 @@
+ 		/* PTR contains the entry that was last written */
+ 		evrp = letoh64(e->ptr);
+ 		rp = evrp;
+-		if (rp < base || rp >= base + ring->size) {
++		if (rp < base || rp >= base + ring->size ||
++		    (rp - base) % sizeof(*e) != 0) {
+ 			printf("%s: invalid ptr 0x%llx\n",
+ 			    __func__, rp);
+ 			break;
+@@ -4012,6 +4175,12 @@
+ 			    __LINE__, ring->rp, ring->wp, rp);
+ 			e = qwx_pci_xfer_ring_get_elem(ring, ring->rp);
+ 			xfer = qwx_pci_xfer_ring_get_data(ring, ring->rp);
++			if (xfer->m == NULL) {
++				printf("%s: no buffer at 0x%llx\n",
++				    __func__, ring->rp);
++				ring->rp = rp;
++				break;
++			}
+ 
+ 			if (ring->rp == evrp)
+ 				len = evlen;
+@@ -4126,7 +4295,8 @@
+ 	DNPRINTF(QWX_D_MHI, "%s: device wp=0x%llx\n", __func__, wp);
+ 
+ 	base = QWX_DMA_DVA(ring->dmamem);
+-	if (ring->rp == rp || rp < base || rp >= base + ring->size)
++	if (ring->rp == rp || rp < base || rp >= base + ring->size ||
++	    (rp - base) % sizeof(*e) != 0)
+ 		return 0;
+ 
+ 	bus_dmamap_sync(sc->sc_dmat, QWX_DMA_MAP(ring->dmamem),
+@@ -4214,7 +4384,8 @@
+ 	 * is still active after a warm reboot.
+ 	 */
+ 	if (psc->bhi_off == 0)
+-		psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
++		psc->bhi_off = qwx_pci_read_block(sc, MHI_BHI_OFFSET,
++		    QWX_PCI_BHI_LEN);
+ 
+ 	ee = qwx_pci_read(sc, psc->bhi_off + MHI_BHI_EXECENV);
+ 	state = qwx_pci_read(sc, MHI_STATUS);
+@@ -4227,8 +4398,12 @@
+ 
+ 	if (ee == MHI_EE_RDDM) {
+ 		/* Firmware crash, e.g. due to invalid DMA memory access. */
++#ifdef PIE_PORT
++		if (psc->bhi_ee == MHI_EE_RDDM)
++			return 1;
++#endif
+ 		psc->bhi_ee = ee;
+-#ifdef QWX_DEBUG
++#if defined(QWX_DEBUG) && !defined(PIE_PORT)
+ 		if (!psc->rddm_triggered) {
+ 			/* Write fw memory dump to root's home directory. */
+ 			task_add(systq, &psc->rddm_task);
+@@ -4242,6 +4417,10 @@
+ 		    (IFF_UP | IFF_RUNNING)) {
+ 			/* Try to reset the device. */
+ 			set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
++#ifdef PIE_PORT
++			qwx_pie_recovery(&sc->sc_ic.ic_if,
++			    PIE80211_RECOVERY_FIRMWARE, 0);
++#endif
+ 			task_add(systq, &sc->init_task);
+ 		}
+ #endif

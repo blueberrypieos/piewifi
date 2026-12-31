@@ -93,7 +93,7 @@ problem with a network.
 A WPA2 network that ends the association before its handshake is done,
 as it does when the passphrase is wrong, is such a problem.
 While associated, also show the SSID, the BSSID, the channel, the signal
-and the rate.
+and, if the driver knows it, the rate.
 The
 .Li rx-ba
 and
@@ -124,8 +124,8 @@ what is allowed worldwide: channels 1 to 11 of the 2.4 GHz band for
 joining a network, and no 5 GHz channel.
 The RTL8733BU driver then also keeps to the lowest power limit of all
 countries.
-PIEbwfm gives the chip no country, and it keeps the default of its
-firmware.
+PIEbwfm and PIEqwx give the chip no country, and it keeps the default of
+its firmware.
 Some networks then do not appear or cannot be joined, and the signal can
 be weaker than allowed.
 .Pp

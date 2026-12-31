@@ -27,6 +27,15 @@ host_fail_after(long n)
 }
 
 long
+host_fail_pause(void)
+{
+	long n = fail_in;
+
+	fail_in = -1;
+	return n;
+}
+
+long
 host_live(void)
 {
 	return live;

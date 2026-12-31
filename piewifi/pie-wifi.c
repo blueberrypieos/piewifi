@@ -52,6 +52,7 @@
 #define WIFI_DIR	"/var/db/wifi"
 #define NETWORKS	WIFI_DIR "/networks"
 #define COUNTRY		WIFI_DIR "/country"
+#define ADDRESS		WIFI_DIR "/address"
 #define COUNTRY_FILE	1
 #define COUNTRY_LOCK	2
 #define WATCH_LOCK	"/var/run/pie-wifi.watch"
@@ -446,9 +447,11 @@ cmd_status(void)
 		return 0;
 	printf("ssid\t");
 	print_ssid(st.ssid.bytes, st.ssid.len < PIE80211_SSID_MAX ? st.ssid.len : PIE80211_SSID_MAX);
-	printf("\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nchannel\t%u\nrssi\t%d\nrate\t%u kb/s\n",
+	printf("\nbssid\t%02x:%02x:%02x:%02x:%02x:%02x\nchannel\t%u\nrssi\t%d\n",
 	    st.bssid[0], st.bssid[1], st.bssid[2], st.bssid[3], st.bssid[4], st.bssid[5],
-	    st.channel, st.rssi, st.rate_kbps);
+	    st.channel, st.rssi);
+	if (st.rate_kbps != 0)
+		printf("rate\t%u kb/s\n", st.rate_kbps);
 	printf("rx-ba\t");
 	print_tids(st.rx_ba_tids);
 	printf("tx-ba\t");
@@ -600,12 +603,35 @@ load_into(struct load *r)
 	load_networks_into(r);
 }
 
+/*
+ * Stores the first address a driver made up for a chip without one, so
+ * that the driver takes it again at its next start. It is never replaced.
+ */
+static void
+keep_address(const char *name)
+{
+	char line[19];
+	int lock;
+
+	if (wifi_made_address(name, line, drv_on) != 0)
+		return;
+	lock = net_lock(NETWORKS);
+	if (lock < 0)
+		return;
+	if (access(ADDRESS, F_OK) != 0 && errno == ENOENT &&
+	    net_write_text(ADDRESS, line, sizeof(line) - 1) != 0)
+		syslog(LOG_ERR, "%s: %s", ADDRESS, strerror(errno));
+	close(lock);
+}
+
 static int
 cmd_load(void)
 {
 	struct load r;
 	char msg[160];
 
+	if (wifi_if() != NULL)
+		keep_address(ifname);
 	load_into(&r);
 	if (r.country_error != 0) {
 		country_said(msg, sizeof(msg), r.country_error, r.country_file);
@@ -788,6 +814,7 @@ watch_scan(struct watch *watch, int *touched)
 			w[i].index = p->if_index;
 			if (watch->missing != 0)
 				watch->missing--;
+			keep_address(p->if_name);
 			*touched = 1;
 		}
 		found = 1;

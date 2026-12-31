@@ -3,7 +3,7 @@ Section: net
 Priority: optional
 Maintainer: Maxwell <maxwell@blueberrypieos.com>
 Build-Depends: pietoolchain-host (>= 0.3.0), pietoolchain-sdk (>= 0.2.0),
- blueberry-pie-os-kernel (>= 12377.121.6+pie16), blueberry-pie-os-kernel-dev (>= 12377.121.6+pie16)
+ blueberry-pie-os-kernel (>= 12377.121.6+pie33), blueberry-pie-os-kernel-dev (>= 12377.121.6+pie33)
 Standards-Version: 4.7.3
 Homepage: https://github.com/blueberrypieos/piewifi
 Vcs-Git: https://github.com/blueberrypieos/piewifi.git
@@ -20,6 +20,7 @@ Description: WiFi station stack and Raspberry Pi 4 and 500 driver
  The pie-wifi command manages networks, country settings and link status.
  The piewifi-rtw88 package adds the RG353V and RG40XX H driver.
  The piewifi-rtw8733bu package adds the Miyoo Flip driver.
+ The piewifi-qwx package adds the Mangmi Air X Pro driver.
 
 Package: piewifi-rtw88
 Architecture: darwin-arm64
@@ -40,3 +41,13 @@ Description: WiFi kernel driver for the Realtek RTL8733BU USB chip
  PIErtw8733bu.kext drives the Realtek RTL8733BU USB WiFi chip,
  as used on the Miyoo Flip. Firmware and radio tables come from
  pie-firmware-rtw8733b.
+
+Package: piewifi-qwx
+Architecture: darwin-arm64
+Depends: piewifi (= ${binary:Version}),
+ blueberry-pie-os-kernel (>= 12377.121.6+pie33),
+ pie-firmware-qca6390 (>= 20261019+ds1-1), pie-firmware-qca6390 (<< 20261019+ds2~)
+Description: Experimental WiFi for the Mangmi Air X Pro
+ PIEqwx.kext provides an experimental QCA6390 backend for the PCI Express
+ WiFi of the Mangmi Air X Pro, from OpenBSD's qwx, with conservative
+ initial power limits.

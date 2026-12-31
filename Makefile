@@ -7,9 +7,10 @@
 # Builds in O:
 #   O/PIE80211Family/PIE80211Family.kext  net80211 from src/openbsd-src
 #   O/PIEbwfm/PIEbwfm.kext                bwfm from src/openbsd-src
+#   O/PIEqwx/PIEqwx.kext                  qwx from src/openbsd-src
 #   O/piewifi/pie-wifi                    the tool
 # KERNEL_DEV is the root blueberry-pie-os-kernel-dev is unpacked in, from
-# a kernel that has the SDIO interface <pie/sdio.h>; PIE_SDK is
+# a kernel that has <pie/sdio.h> and <pie/pci.h>; PIE_SDK is
 # pietoolchain's SDK and O the build directory.
 # IONETWORKING_KEXT_DIR holds the IONetworkingFamily.kext the kexts are
 # checked against, by default the one blueberry-pie-os-kernel installs in
@@ -23,6 +24,7 @@ all:
 	$(MAKE) -f PIE80211Family/Makefile
 	$(MAKE) -f PIErtw8733bu/Makefile
 	$(MAKE) -f PIEbwfm/Makefile
+	$(MAKE) -f PIEqwx/Makefile
 	$(MAKE) -f PIErtw88/Makefile
 	$(MAKE) -f piewifi/Makefile
 
@@ -30,6 +32,7 @@ check:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_source_notices.py'
 	$(MAKE) -f PIE80211Family/tests/Makefile
 	$(MAKE) -f PIEbwfm/tests/Makefile
+	$(MAKE) -f PIEqwx/tests/Makefile
 	$(MAKE) -f regulatory/Makefile check
 	$(MAKE) -f PIErtw88/tests/Makefile
 	$(MAKE) -f piewifi/Makefile check

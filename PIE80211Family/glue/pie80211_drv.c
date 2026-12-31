@@ -1645,6 +1645,7 @@ static const struct {
 	{ PIE80211_CMD_WATCH, sizeof(struct pie80211_watch), 0, 1 },
 	{ PIE80211_CMD_RECOVER, 0, 1, 1 },
 	{ PIE80211_CMD_RECOVERY_STATUS, sizeof(struct pie80211_recovery_status), 0, 0 },
+	{ PIE80211_CMD_ADDRESS, sizeof(struct pie80211_address), 0, 0 },
 };
 
 int
@@ -1685,6 +1686,13 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 			recovery->recovery_age = (uint32_t)((pie80211_nsecuptime() - d->d_recovery_ns) / 1000000000);
 		pie80211_unlock();
 		return 0;
+	}
+	if (cmd == PIE80211_CMD_ADDRESS) {
+		if (len != sizeof(struct pie80211_address))
+			return EINVAL;
+		return d->d_fmops != NULL && d->d_fmops->made_address != NULL ?
+		    d->d_fmops->made_address(d->d_softc, ((struct pie80211_address *)data)->bytes) :
+		    EOPNOTSUPP;
 	}
 	if (cmd == PIE80211_CMD_WATCH || cmd == PIE80211_CMD_RECOVER) {
 		if (d->d_reset_start == NULL)

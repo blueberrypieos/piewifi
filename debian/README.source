@@ -12,3 +12,10 @@ scanner's partial-path exclusions. Other source files remain checked.
 
 The regulatory database inputs are pinned separately. Their ISC licence
 and hashes are checked when the channel tables are generated.
+
+qwx comes from OpenBSD under the ISC and BSD-3-Clause-Clear licences. Its
+notices name no GPL alternative. BSD-3-Clause-Clear grants no patent
+licence. Patch 0007 is OpenBSD's own later revisions of the same files.
+
+PIEqwx needs a kernel with SM8250 and pie_pci_enable_messages() of
+<pie/pci.h>. 12377.121.6+pie33 is the first release that has both.

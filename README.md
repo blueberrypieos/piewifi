@@ -1,6 +1,6 @@
 # piewifi
 
-WiFi for PIE, in four kexts:
+WiFi for PIE, in five kexts:
 
 - `PIE80211Family.kext` is OpenBSD's net80211, the 802.11 stack, for a
   station. It does WPA2-PSK in the kernel.
@@ -14,6 +14,8 @@ WiFi for PIE, in four kexts:
 - `PIErtw8733bu.kext` implements RTL8733BU USB station operation on RK3566.
   It loads external radio data and NIC firmware. It uses passive 2.4 GHz
   scans, 20 MHz, legacy TX rates and hardware pairwise and group CCMP.
+- `PIEqwx.kext` runs OpenBSD's qwx driver for the QCA6390 of the Mangmi
+  Air X Pro, on PCI Express. It uses the family as PIEbwfm does.
 
 ## Country
 
@@ -27,8 +29,8 @@ kept in `/var/db/wifi/country` and used again after a restart.
 Without a country, PIErtw88 and PIErtw8733bu use the worldwide rules:
 they join networks on 2.4 GHz channels 1 to 11 only, and on no 5 GHz
 channel. PIErtw8733bu also keeps to the lowest power limit of all
-countries in its data file. PIEbwfm leaves the chip at the default of its
-firmware. `pie-wifi(8)` has the details.
+countries in its data file. PIEbwfm and PIEqwx leave the chip at the default
+of its firmware. `pie-wifi(8)` has the details.
 
 ## RG353V station support
 
@@ -52,13 +54,36 @@ later. Matching is limited to the RTL8821CS SDIO function. The initial
 power profile is experimental. Keep USB Ethernet available during trials.
 The `piewifi-rtw88` package holds `PIErtw88.kext`.
 
+## QCA6390
+
+`PIEqwx.kext` needs a kernel with `<pie/pci.h>` and support for the SM8250,
+12377.121.6+pie33 or later. It uses 32 PCI messages, which the kernel sets
+up. The `piewifi-qwx` package holds it. The driver is experimental and
+transmits with at most 10 dBm, or less where the country or the channel
+allows less.
+
+At the start the log has a line for each stage: the messages, the chip's
+version, the firmware, the chip ready, and the first scan. The line that
+is missing, or the error in its place, shows where a start ends.
+
+When the access point sends no beacons, the driver asks it with a probe
+request, and joins again if no answer comes. A handshake that takes more
+than 10 s or a key that the chip refuses ends the join. When the firmware
+stops, the driver starts the chip again. `pie-wifi status` shows the
+recoveries and the problem. An interface down tells the access point that
+the station leaves.
+
+Roaming to another access point during a connection, WEP, management frame
+protection and power saving are left out.
+
 ## Layout
 
 - `src/openbsd-src` is a submodule at OpenBSD's release point. The build
   uses its `sys/net80211`, the AES, SHA, MD5, HMAC, CMAC and key wrap code
   of `sys/crypto`, the red-black trees of `sys/sys/tree.h` and
-  `sys/kern/subr_tree.c`, and bwfm: `sys/dev/ic/bwfm*` and
-  `sys/dev/sdmmc/if_bwfm_sdio*`. The tests also take its `sys/sys/queue.h`.
+  `sys/kern/subr_tree.c`, bwfm: `sys/dev/ic/bwfm*` and
+  `sys/dev/sdmmc/if_bwfm_sdio*`, and qwx: `sys/dev/ic/qwx*` and
+  `sys/dev/pci/if_qwx_pci.c`. The tests also take its `sys/sys/queue.h`.
 - `src/rtw88` holds Linux's rtw88 headers, the RTL8821C chip code and its
   tables, unmodified. They are dual-licensed, and the build uses them under
   BSD-3-Clause. `PIErtw88/upstream.json` pins them.
@@ -89,6 +114,7 @@ The `piewifi-rtw88` package holds `PIErtw88.kext`.
   matches the chip's SDIO function, the glue that runs bwfm on xnu, and the
   firmware list. `PIEbwfm/tests` runs bwfm on the build machine against a
   fake chip.
+- `PIEqwx/` holds the same for the QCA6390 and qwx.
 
 ## Building
 
@@ -101,8 +127,10 @@ Then, in a build root with pietoolchain and blueberry-pie-os-kernel-dev:
 `/var/lib/pietoolchain/cross-root`. `PIE_SDK` names pietoolchain's SDK and
 `O` the build directory, `build` by default. The kexts are
 `O/PIE80211Family/PIE80211Family.kext`, `O/PIEbwfm/PIEbwfm.kext`,
-`O/PIErtw88/PIErtw88.kext` and `O/PIErtw8733bu/PIErtw8733bu.kext`. PIErtw88
-is checked against RK3566. The others are checked against every PIE kernel.
+`O/PIErtw88/PIErtw88.kext`, `O/PIErtw8733bu/PIErtw8733bu.kext` and
+`O/PIEqwx/PIEqwx.kext`. PIErtw88 is checked against RK3566 and H700,
+PIEqwx against the kernels with PCI, and the others against every PIE
+kernel.
 The tool is
 `O/piewifi/pie-wifi`.
 
@@ -132,8 +160,8 @@ The firmware remains unmodified.
 The `piewifi-rtw8733bu` package holds `PIErtw8733bu.kext` for the
 Realtek RTL8733BU USB chip on the Miyoo Flip. It requires
 `pie-firmware-rtw8733b`, which supplies the radio tables and NIC firmware
-under `/usr/share/firmware/rtw88/`. Use PIE80211Family 0.2.7 and the matching
-pie-wifi command. Missing or outdated data leaves the radio off and appears
+under `/usr/share/firmware/rtw88/`. Use PIE80211Family 0.2.7 or later and the
+matching pie-wifi command. Missing or outdated data leaves the radio off and appears
 in `pie-wifi status`. Install the data package, then reload the driver.
 
 The driver supports passive 2.4 GHz scans, 20 MHz station channels and
@@ -181,6 +209,10 @@ transmitting. A country with no such channels is refused. With no country
 set, channels 1 to 11 use the lowest factory power limits. Channels 12 to
 14 stay closed.
 
+PIEqwx reads the QCA6390's firmware, its M3 image and the board data in
+`/usr/share/firmware/ath11k/QCA6390/hw2.0`, which pie-firmware-qca6390
+installs. It loads only files whose name, size and SHA-256 it knows.
+
 ## Boot-args
 
 - `pie_wifi=0` keeps the driver from starting.
@@ -201,3 +233,8 @@ networks. With no country stored, none is given, and the chip keeps the
 default of its firmware. PIErtw88 starts with the world country `00` and
 also enforces any valid programmed hardware country. A setup file holds
 networks only.
+
+Some chips have no MAC address of their own, and their driver makes up a
+random one. `pie-wifi load` and `watch` store the first in `/var/db/wifi/address`
+for a driver that asks for it. Only PIEqwx does, and takes it again at each
+start; remove the file for a new one.

@@ -21,6 +21,7 @@ extern void (*host_gate_exit_hook)(void);
 	} while (0)
 
 void host_fail_after(long n);
+long host_fail_pause(void);
 long host_live(void);
 void host_advance(uint64_t ns);
 int host_report(const char *name);

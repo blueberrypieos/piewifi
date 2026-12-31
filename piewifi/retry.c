@@ -3,6 +3,7 @@
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  */
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <syslog.h>
 #include <pie80211/ioctl.h>
@@ -88,6 +89,20 @@ int
 wifi_country_refused(int error)
 {
 	return error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP;
+}
+
+int
+wifi_made_address(const char *name, char text[19],
+    int (*call)(const char *, unsigned long, void *, size_t, int))
+{
+	struct pie80211_address addr;
+	const uint8_t *a = addr.bytes;
+
+	memset(&addr, 0, sizeof(addr));
+	if (call(name, PIE80211_CMD_ADDRESS, &addr, sizeof(addr), 0) != 0 || (a[0] & 3) != 2)
+		return -1;
+	snprintf(text, 19, "%02x:%02x:%02x:%02x:%02x:%02x\n", a[0], a[1], a[2], a[3], a[4], a[5]);
+	return 0;
 }
 
 int

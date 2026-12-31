@@ -18,7 +18,9 @@
  * once a second and calls if_watchdog when it reaches 0, as OpenBSD does.
  * set_country may be NULL. So may link_info: in RUN it gives the signal in
  * dBm and the transmit rate in kb/s that the firmware has for the network
- * joined, for the status command.
+ * joined, 0 if it does not say it, for the status command. made_address, also optional, gives an
+ * address that the driver made up for a chip without one, and would read
+ * from /var/db/wifi/address at its next start. pie-wifi stores it there.
  *
  * Between attach and detach the family hooks the ic's newstate and set_key.
  * It refuses to join a network whose group cipher is not CCMP, as for any
@@ -48,6 +50,7 @@ struct pie80211_fullmac_ops {
 	void (*stop)(void *softc);
 	int (*set_country)(void *softc, const char code[2]);
 	int (*link_info)(void *softc, int8_t *rssi, uint32_t *rate_kbps);
+	int (*made_address)(void *softc, uint8_t addr[6]);
 };
 
 struct pie80211_drv *pie80211_drv_attach_ic(struct ieee80211com *ic,
