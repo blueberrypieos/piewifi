@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.Dd December 18, 2026
+.Dd December 21, 2026
 .Dt PIE-WIFI 8
 .Os
 .Sh NAME
@@ -69,11 +69,14 @@ The scan is passive: the chip listens for the networks' beacons.
 While the interface is joined to a network, it does not scan.
 .Nm
 then says so and lists the networks it saw before.
+An empty result prints that no networks were found and shows the current
+interface state, link and any reported problem.
 .It Cm join Ar ssid Op Fl Fl open
 Store a network and give it to the kernel.
 Without
 .Fl Fl open ,
 ask for its passphrase on the terminal, without echo.
+If standard input is redirected, read the passphrase from it instead.
 A passphrase has 8 to 63 printable ASCII characters.
 A stored network of the same SSID is replaced.
 .It Cm forget Ar ssid
@@ -101,11 +104,33 @@ ack sessions, separated by commas, or
 PIEbwfm reports
 .Li none
 for both lines because its firmware manages aggregation itself.
+A hardware timeout, a driver failure, and missing or old WiFi data files
+are also reported as problems.
+When the driver has recovered a dead link, a
+.Li recoveries
+line shows how often, how long ago the last one was, and its reason.
+PIErtw8733bu reports recoveries.
 .It Cm country Ar code
 Store the regulatory country, two capital letters, and give it to the
 kernel.
-Without a stored country, none is given, and the chip keeps the default
-of its firmware.
+A country that the driver refuses is not stored.
+PIE sets no country.
+Set the country the device is used in, and set it again after moving to
+another one.
+It decides the channels and the transmit power.
+.Pp
+Without a stored country, the RTL8821CS and RTL8733BU drivers use only
+what is allowed worldwide: channels 1 to 11 of the 2.4 GHz band for
+joining a network, and no 5 GHz channel.
+The RTL8733BU driver then also keeps to the lowest power limit of all
+countries.
+PIEbwfm gives the chip no country, and it keeps the default of its
+firmware.
+Some networks then do not appear or cannot be joined, and the signal can
+be weaker than allowed.
+.Pp
+A country does not raise the power above the chip's calibration or the
+limits of the country, so for some countries the power stays the same.
 .It Cm load
 Give the stored country and networks to the kernel, in place of the
 networks it has.
@@ -146,18 +171,20 @@ it looks for interfaces every 5 seconds and tries again at that pace.
 This goes on until as many WiFi interfaces are present as before.
 A failure is logged once, until it changes.
 .Pp
-On an enabled RTL8821CS interface with networks to join,
+On an enabled RTL8821CS or RTL8733BU interface with networks to join,
 .Cm watch
 requests a driver restart when the link stays down.
-It allows 12 seconds to join when the link goes down and after each
-accepted restart request.
+It allows 30 seconds to join when a link is lost, and 12 seconds at the
+start and after each accepted restart request.
+A join that is under way gets 12 seconds more.
 A start error ends the wait early.
 After this wait it adds a delay of 1, 2, 4 and then 8 seconds.
 When each start succeeds, the first requests come after 13, 27, 43 and
 63 seconds.
-Then it requests a restart every 10 minutes while the link stays down.
+Then it requests a restart every 10 minutes while the link stays down, or
+every minute after a start error.
 When the link comes up the schedule starts again.
-The driver resets the card, reloads the firmware and scans again.
+The driver resets the radio, reloads the firmware and scans again.
 Overlapping requests can share a reset.
 The first request after the link goes down, and its reason, go to the
 system log.
@@ -225,8 +252,10 @@ exits 1 when the time runs out before the link is up.
 .Cm import
 exits 3 when it stored the networks but the file stays.
 .Sh EXAMPLES
-Join a WPA2 network, then wait for the link:
+Set the country, with its two-letter code in place of XX, then join a
+WPA2 network and wait for the link:
 .Bd -literal -offset indent
+# pie-wifi country XX
 # pie-wifi join 'Home Network'
 Passphrase:
 # pie-wifi wait 30 && pie-wifi status

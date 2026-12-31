@@ -1,6 +1,6 @@
 # piewifi
 
-WiFi for PIE, in three kexts:
+WiFi for PIE, in four kexts:
 
 - `PIE80211Family.kext` is OpenBSD's net80211, the 802.11 stack, for a
   station. It does WPA2-PSK in the kernel.
@@ -10,6 +10,25 @@ WiFi for PIE, in three kexts:
 - `PIErtw88.kext` drives the RTL8821CS in the RG353V internal SDIO slot.
   It uses the BSD-licensed rtw88 hardware implementation and tables with
   PIE's native SDIO and station interfaces.
+
+- `PIErtw8733bu.kext` implements RTL8733BU USB station operation on RK3566.
+  It loads external radio data and NIC firmware. It uses passive 2.4 GHz
+  scans, 20 MHz, legacy TX rates and hardware pairwise and group CCMP.
+
+## Country
+
+Set the country the device is used in before joining a network:
+
+    pie-wifi country XX
+
+XX is the country's two-letter code. No package sets one. The setting is
+kept in `/var/db/wifi/country` and used again after a restart.
+
+Without a country, PIErtw88 and PIErtw8733bu use the worldwide rules:
+they join networks on 2.4 GHz channels 1 to 11 only, and on no 5 GHz
+channel. PIErtw8733bu also keeps to the lowest power limit of all
+countries in its data file. PIEbwfm leaves the chip at the default of its
+firmware. `pie-wifi(8)` has the details.
 
 ## RG353V station support
 
@@ -62,7 +81,8 @@ The `piewifi-rtw88` package holds `PIErtw88.kext`.
 - `piewifi/` holds the pie-wifi tool that stores networks and gives them
   to the kernel.
 - `man/` holds pie-wifi's manual page.
-- `PIErtw88/` holds the native Realtek adapter and its host tests.
+- `PIErtw88/` holds the native SDIO Realtek adapter and its host tests.
+- `PIErtw8733bu/` holds the USB RTL8733B station driver and its host tests.
 - `regulatory/` generates and checks the country tables.
 - `tests/` checks the pinned upstream sources and their licence notices.
 - `PIEbwfm/` holds the driver kext's own code: the IOKit driver that
@@ -80,9 +100,9 @@ Then, in a build root with pietoolchain and blueberry-pie-os-kernel-dev:
 `KERNEL_DEV` is the root the kernel-dev package is unpacked in, by default
 `/var/lib/pietoolchain/cross-root`. `PIE_SDK` names pietoolchain's SDK and
 `O` the build directory, `build` by default. The kexts are
-`O/PIE80211Family/PIE80211Family.kext`, `O/PIEbwfm/PIEbwfm.kext` and
-`O/PIErtw88/PIErtw88.kext`. The family and Broadcom driver are checked
-against every PIE kernel. The Realtek backend is checked against RK3566.
+`O/PIE80211Family/PIE80211Family.kext`, `O/PIEbwfm/PIEbwfm.kext`,
+`O/PIErtw88/PIErtw88.kext` and `O/PIErtw8733bu/PIErtw8733bu.kext`. PIErtw88
+is checked against RK3566. The others are checked against every PIE kernel.
 The tool is
 `O/piewifi/pie-wifi`.
 
@@ -109,6 +129,58 @@ PIErtw88 loads `/usr/share/firmware/rtw88/rtw8821c_fw.bin` from
 pie-firmware-rtw88. It checks the pinned firmware length and SHA-256.
 The firmware remains unmodified.
 
+The `piewifi-rtw8733bu` package holds `PIErtw8733bu.kext` for the
+Realtek RTL8733BU USB chip on the Miyoo Flip. It requires
+`pie-firmware-rtw8733b`, which supplies the radio tables and NIC firmware
+under `/usr/share/firmware/rtw88/`. Use PIE80211Family 0.2.7 and the matching
+pie-wifi command. Missing or outdated data leaves the radio off and appears
+in `pie-wifi status`. Install the data package, then reload the driver.
+
+The driver supports passive 2.4 GHz scans, 20 MHz station channels and
+WPA2-PSK with hardware pairwise and group CCMP. Transmit rates are fixed
+legacy rates. Country settings and factory calibration constrain channels
+and transmit power. It does not support 5 GHz, HT, AP mode or power saving.
+Automatic rate control, IQK and DPK remain later work.
+
+An interface down tells the access point that the station leaves, so that a
+quick up joins at once. An interface down/up after a worker fault restarts
+firmware, radio and station setup before joining again. Receive queues remain armed during
+ordinary channel changes.
+The first start runs in the worker. A temporary error gets three retries,
+after pauses of 1, 2 and 4 s. Removing the device cancels the retries.
+
+The driver watches a joined link:
+
+- After 8 s without any frame from the access point it sends a probe. When
+  the probe gets no answer, it joins again.
+- When 16 or more unicast frames get no answer for 20 s, or the access
+  point acknowledges none of 16 sampled frames for 20 s, it joins again.
+  Acknowledgements keep a one-way link up, including on an open network.
+  Broadcasts that the access point sends as unicast are no answers.
+- When the network has answered nothing since the join and 5 ARP,
+  neighbour or DHCP requests went out within 15 s, it joins again, 15 s
+  after the first request and at least 3 s after the fifth. It does this
+  at most twice in a row. An answer, an interface down/up by the user or
+  another access point starts a new count.
+- When a new join after lost beacons or unanswered frames brings no answer
+  either, it restarts the firmware and the radio. Further steps wait 1 min,
+  then twice as long each time, up to 10 min. A link that worked after
+  joining waits at most 1 min.
+- It restarts the firmware and the radio when the firmware stops, when no
+  frame leaves the chip's transmit queue for 12 s, and after a USB error.
+
+The chip repeats a data frame up to 7 times and a frame of a join up to
+15 times. At most 96 pages of 128 bytes wait in its transmit queue.
+
+`pie-wifi watch` starts the interface again after a restart. `pie-wifi
+status` shows the number of recoveries and the last reason. `sysctl
+debug.rtw8733bu.stats` shows the counters, with firmware, queue and
+temperature readings taken every 10 s.
+The family sees only channels on which the country and factory plan allow
+transmitting. A country with no such channels is refused. With no country
+set, channels 1 to 11 use the lowest factory power limits. Channels 12 to
+14 stay closed.
+
 ## Boot-args
 
 - `pie_wifi=0` keeps the driver from starting.
@@ -120,7 +192,8 @@ from it in `/var/db/wifi/networks`, mode 0600. `pie-wifi import FILE` reads
 `ssid=` and `passphrase=` lines, stores the networks, then deletes the
 file. If the file stays, import says so and exits 3. `pie-wifi load`
 gives the stored networks to the kernel.
-No command prints or logs a key or a passphrase.
+A redirected standard input supplies the join passphrase. A terminal uses
+a prompt with echo disabled. No command prints or logs a key or a passphrase.
 
 `pie-wifi country XX` stores the regulatory country and gives it to the
 kernel. `pie-wifi load` and `pie-wifi watch` give it again before the

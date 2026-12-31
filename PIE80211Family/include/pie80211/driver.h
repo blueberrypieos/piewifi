@@ -29,10 +29,13 @@
  * is full the controller holds its output, and the host's tx_wake restarts
  * it. Management and EAPOL frames still reach the driver then.
  *
- * Only pairwise CCMP keys reach the driver. A frame sent with
- * PIE80211_DRV_TX_HW_KEY carries its CCMP header with the packet number,
- * and the driver adds the MIC. A frame the driver decrypted keeps its CCMP
- * header and MIC, and is marked PIE80211_DRV_RX_DECRYPTED.
+ * Pairwise CCMP keys reach the driver. CAP_GROUP_CCMP also sends group
+ * keys with KEY_GROUP and their id. Complete with the supplied generation.
+ * New requests supersede pending keys in the same slot.
+ * A frame sent with PIE80211_DRV_TX_HW_KEY carries its CCMP header with
+ * the packet number, and the driver adds the MIC. A frame the driver
+ * decrypted keeps its CCMP header and MIC and is marked
+ * PIE80211_DRV_RX_DECRYPTED.
  */
 #ifndef _PIE80211_DRIVER_H
 #define _PIE80211_DRIVER_H
@@ -63,6 +66,9 @@ struct pie80211_drv;
 /* usage: retain TX_LEAVE through stop and bound its transmission attempt. */
 #define PIE80211_DRV_CAP_TX_LEAVE		0x0020
 #define PIE80211_DRV_CAP_RESET_START		0x0040
+/* usage: reject joins and states beyond passive scanning. */
+#define PIE80211_DRV_CAP_SCAN_ONLY	0x0080
+#define PIE80211_DRV_CAP_GROUP_CCMP	0x0100
 
 struct pie80211_drv_chan {
 	uint16_t freq;
@@ -110,10 +116,13 @@ struct pie80211_drv_key {
 	uint8_t addr[6];
 	uint8_t len;
 	uint8_t key[16];
+	uint8_t id:3;
+	uint8_t flags:5;
 	uint64_t rsc;
 	uint64_t tsc;
 	uint64_t generation;
 };
+#define PIE80211_DRV_KEY_GROUP		0x01
 
 struct pie80211_drv_edca {
 	uint8_t aifsn;
@@ -153,6 +162,7 @@ struct pie80211_drv_tx {
 
 #define PIE80211_DRV_RX_DECRYPTED	0x0001
 #define PIE80211_DRV_RX_KEY_GENERATION	0x0002
+#define PIE80211_DRV_RX_GROUP_KEY		0x0004
 
 struct pie80211_drv_rx {
 	uint32_t flags;
@@ -184,7 +194,15 @@ void pie80211_drv_detach(struct pie80211_drv *d);
 int pie80211_drv_channels(struct pie80211_drv *d, const struct pie80211_drv_chan *channels,
     size_t nchan);
 void pie80211_drv_started(struct pie80211_drv *d, int error);
+/* usage: capture in start, then retain through worker operations and cleanup. */
+uint64_t pie80211_drv_start_token(struct pie80211_drv *d);
+void pie80211_drv_started_token(struct pie80211_drv *d, uint64_t token, int error);
+void pie80211_drv_failed_token(struct pie80211_drv *d, uint64_t token, int error);
+/* usage: report unavailable radio data with +1 and balance it with -1 on detach. */
+void pie80211_drv_data_problem(int change);
 void pie80211_drv_state_done(struct pie80211_drv *d);
+/* usage: refuse the pending join with a PIE80211_PROBLEM_ reason. */
+void pie80211_drv_state_failed(struct pie80211_drv *d, uint32_t problem);
 void pie80211_drv_key_done(struct pie80211_drv *d, int error);
 /* usage: complete the generation supplied to set_key. */
 void pie80211_drv_key_done_generation(struct pie80211_drv *d, uint64_t generation, int error);
@@ -196,6 +214,8 @@ void pie80211_drv_tx_done(struct pie80211_drv *d, uint32_t cookie, int acked);
 /* usage: rate is in 500 kb/s units, or HT20 MCS 0-7 with RATE_MCS and optional RATE_SGI. */
 void pie80211_drv_tx_rate(struct pie80211_drv *d, const uint8_t bssid[6], uint8_t rate);
 void pie80211_drv_lost(struct pie80211_drv *d);
+/* usage: record a recovery with its PIE80211_RECOVERY_ reason. rejoin also leaves the access point and scans again. */
+void pie80211_drv_recovery(struct pie80211_drv *d, uint32_t reason, int rejoin);
 /* usage: report a terminal fault. Clear the report before retrying start. */
 void pie80211_drv_fault(struct pie80211_drv *d, int faulted);
 /* usage: an automatic start must leave a terminal fault latched. */

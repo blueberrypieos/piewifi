@@ -17,8 +17,11 @@
 # copies of the upstream files the build uses. check builds the tests for
 # the build machine and runs them.
 
+.NOTPARALLEL:
+
 all:
 	$(MAKE) -f PIE80211Family/Makefile
+	$(MAKE) -f PIErtw8733bu/Makefile
 	$(MAKE) -f PIEbwfm/Makefile
 	$(MAKE) -f PIErtw88/Makefile
 	$(MAKE) -f piewifi/Makefile

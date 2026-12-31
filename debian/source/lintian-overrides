@@ -44,3 +44,4 @@ superfluous-file-pattern debian/build/obj/rtw88-generated/rtw88_mac.inc [debian/
 superfluous-file-pattern debian/build/obj/rtw88-generated/rtw88_power.inc [debian/copyright:*]
 superfluous-file-pattern debian/build/obj/rtw88-generated/rtw88_regs.inc [debian/copyright:*]
 superfluous-file-pattern debian/build/obj/rtw88-regulatory/rtw88_regulatory_data.h [debian/copyright:*]
+superfluous-file-pattern debian/build/obj/rtw8733bu-regulatory/r33_regulatory_data.h [debian/copyright:*]

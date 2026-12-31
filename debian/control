@@ -19,6 +19,7 @@ Description: WiFi station stack and Raspberry Pi 4 and 500 driver
  with CCMP. PIEbwfm.kext drives the CYW43455 on the Raspberry Pi 4 and 500.
  The pie-wifi command manages networks, country settings and link status.
  The piewifi-rtw88 package adds the RG353V and RG40XX H driver.
+ The piewifi-rtw8733bu package adds the Miyoo Flip driver.
 
 Package: piewifi-rtw88
 Architecture: darwin-arm64
@@ -29,3 +30,13 @@ Description: Experimental WiFi for the RG353V and RG40XX H
  PIErtw88.kext provides an experimental RTL8821CS backend for the
  RG353V and RG40XX H internal SDIO slots with conservative initial
  power limits.
+
+Package: piewifi-rtw8733bu
+Architecture: darwin-arm64
+Depends: piewifi (= ${binary:Version}),
+ blueberry-pie-os-kernel (>= 12377.121.6+pie16),
+ pie-firmware-rtw8733b (>= 1), pie-firmware-rtw8733b (<< 2)
+Description: WiFi kernel driver for the Realtek RTL8733BU USB chip
+ PIErtw8733bu.kext drives the Realtek RTL8733BU USB WiFi chip,
+ as used on the Miyoo Flip. Firmware and radio tables come from
+ pie-firmware-rtw8733b.

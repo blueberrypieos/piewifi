@@ -1,3 +1,31 @@
+piewifi (8) blueberry-pie-os; urgency=medium
+
+  * PIErtw8733bu drives the Realtek RTL8733BU USB WiFi chip, as on the
+    Miyoo Flip. It is in its own package, piewifi-rtw8733bu. Its firmware
+    and radio tables come from pie-firmware-rtw8733b.
+  * PIErtw8733bu detects a dead link and recovers. It joins again when
+    frames or beacons stop, or when nothing answers after a join. It
+    restarts the firmware and the radio when a new join does not bring
+    lost beacons or frames back, or when the chip stops. pie-wifi status
+    shows the recoveries.
+  * A scan listens for 600 ms on the channel of the last network.
+  * pie-wifi watch allows 30 seconds to join again after a lost link.
+  * The family can hand group keys to drivers that decrypt them in
+    hardware.
+  * A failure from an earlier start no longer stops a newer one.
+  * A join no longer fails when the access point repeats the first message
+    of the WPA2 handshake.
+  * pie-wifi scan says when it finds no networks. pie-wifi status names a
+    hardware timeout, a driver failure, and missing or old WiFi data
+    files.
+  * pie-wifi country does not store a country that the driver refuses.
+  * pie-wifi reads the passphrase from standard input when that is not a
+    terminal.
+  * The manual page tells the user to set the country, and says which
+    channels and which power are used without one.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 23:45:00 +0000
+
 piewifi (7) blueberry-pie-os; urgency=medium
 
   * Link the kexts with debug maps relative to the source tree.

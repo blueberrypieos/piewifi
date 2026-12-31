@@ -1,0 +1,40 @@
+Description: Keep the SNonce when message 1 of the handshake is repeated
+ An access point repeats message 1 with the same ANonce when message 2
+ comes late. ieee80211_recv_4way_msg1() made a new SNonce each time. The
+ access point answers the first message 2, and its message 3 then failed
+ the check against the keys of the second SNonce. The join ended after
+ some seconds. The SNonce now stays until the pairwise key is installed
+ or the ANonce changes.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-28
+
+--- a/src/openbsd-src/sys/net80211/ieee80211_pae_input.c
++++ b/src/openbsd-src/sys/net80211/ieee80211_pae_input.c
+@@ -16,6 +16,7 @@
+  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  */
+ /* Modified 2026-11-19: includes whose names xnu also has are quoted, to find PIE's headers. */
++/* Modified 2026-12-28: a repeated message 1 of the 4-way handshake keeps the SNonce. */
+ 
+ /*
+  * This code implements the 4-Way Handshake and Group Key Handshake protocols
+@@ -255,11 +256,14 @@
+ 		memcpy(ni->ni_pmk, ic->ic_psk, IEEE80211_PMK_LEN);
+ 	ni->ni_flags |= IEEE80211_NODE_PMK;
+ 
+-	/* save authenticator's nonce (ANonce) */
+-	memcpy(ni->ni_nonce, key->nonce, EAPOL_KEY_NONCE_LEN);
++	if (!(ni->ni_flags & IEEE80211_NODE_RSN_NEW_PTK) ||
++	    memcmp(ni->ni_nonce, key->nonce, EAPOL_KEY_NONCE_LEN) != 0) {
++		/* save authenticator's nonce (ANonce) */
++		memcpy(ni->ni_nonce, key->nonce, EAPOL_KEY_NONCE_LEN);
+ 
+-	/* generate supplicant's nonce (SNonce) */
+-	arc4random_buf(ic->ic_nonce, EAPOL_KEY_NONCE_LEN);
++		/* generate supplicant's nonce (SNonce) */
++		arc4random_buf(ic->ic_nonce, EAPOL_KEY_NONCE_LEN);
++	}
+ 
+ 	/* TPTK = CalcPTK(PMK, ANonce, SNonce) */
+ 	ieee80211_derive_ptk(ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,

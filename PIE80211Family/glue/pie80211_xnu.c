@@ -13,9 +13,30 @@
 #include <sys/random.h>
 #include <sys/systm.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
+#include <pie80211/driver.h>
 #include <IOKit/IOLib.h>
 #include <pie80211/family_xnu.h>
 #include <pie80211/platform.h>
+
+static int pie_data_problems;
+SYSCTL_DECL(_debug);
+static int
+pie80211_data_problem SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	if (req->newptr != USER_ADDR_NULL) return EPERM;
+	int value = __atomic_load_n(&pie_data_problems,__ATOMIC_ACQUIRE);
+	return SYSCTL_OUT(req,&value,sizeof(value));
+}
+SYSCTL_PROC(_debug,OID_AUTO,piewifi_data_problem,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,
+	NULL,0,pie80211_data_problem,"I","WiFi radios with missing or outdated data");
+
+void
+pie80211_drv_data_problem(int change)
+{
+	__atomic_add_fetch(&pie_data_problems,change,__ATOMIC_ACQ_REL);
+}
 
 static lck_grp_t *pie_grp;
 static lck_mtx_t *pie_mtx;
@@ -204,6 +225,7 @@ pie80211_kext_start(kmod_info_t *ki, void *data)
 	if (pie_mtx != NULL && pie_gate_mtx != NULL && pie80211_timer_start(pie80211_fire) == 0) {
 		pie_stopping = false;
 		pie_timer_on = true;
+		sysctl_register_oid(&sysctl__debug_piewifi_data_problem);
 		return KERN_SUCCESS;
 	}
 	if (pie_gate_mtx != NULL)
@@ -223,6 +245,7 @@ pie80211_kext_stop(kmod_info_t *ki, void *data)
 	pie_stopping = true;
 	pie_timer_on = false;
 	lck_mtx_unlock(pie_mtx);
+	sysctl_unregister_oid(&sysctl__debug_piewifi_data_problem);
 	pie80211_timer_stop();
 	lck_mtx_free(pie_gate_mtx, pie_grp);
 	lck_mtx_free(pie_mtx, pie_grp);

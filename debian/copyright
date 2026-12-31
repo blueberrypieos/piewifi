@@ -45,6 +45,36 @@ Files-Included:
  PIErtw88/table_compat/main.h
  PIErtw88/table_compat/phy.h
  PIErtw88/upstream.json
+ PIErtw8733bu/Info.plist
+ PIErtw8733bu/Makefile
+ PIErtw8733bu/RTW8733USB.cpp
+ PIErtw8733bu/gen_regulatory.py
+ PIErtw8733bu/r33.h
+ PIErtw8733bu/r33_cam.c
+ PIErtw8733bu/r33_chip.c
+ PIErtw8733bu/r33_data.c
+ PIErtw8733bu/r33_dump.c
+ PIErtw8733bu/r33_efuse.c
+ PIErtw8733bu/r33_family.h
+ PIErtw8733bu/r33_hash.c
+ PIErtw8733bu/r33_link.c
+ PIErtw8733bu/r33_link.h
+ PIErtw8733bu/r33_os.h
+ PIErtw8733bu/r33_program.c
+ PIErtw8733bu/r33_radio.c
+ PIErtw8733bu/r33_regulatory.c
+ PIErtw8733bu/r33_regulatory.h
+ PIErtw8733bu/r33_rx.c
+ PIErtw8733bu/r33_rx.h
+ PIErtw8733bu/r33_stage2.c
+ PIErtw8733bu/r33_station.c
+ PIErtw8733bu/r33_station.h
+ PIErtw8733bu/r33_stats.c
+ PIErtw8733bu/r33_stats.h
+ PIErtw8733bu/r33_tx.c
+ PIErtw8733bu/r33_tx.h
+ PIErtw8733bu/r33_worker.h
+ PIErtw8733bu/r33_xnu.c
  common.mk
  man/*
  patches/*
@@ -283,6 +313,7 @@ License: ISC
 
 Files: debian/build/obj/patched/sys/net80211/ieee80211_pae_input.c
  debian/build/obj/patched/sys/net80211/ieee80211_pae_output.c
+ patches/0006-net80211-repeated-message-1.patch
 Copyright: 2007-2008 Damien Bergamini <damien.bergamini@free.fr>
  2026 The Blueberry Pie OS Authors
 License: ISC
@@ -343,7 +374,9 @@ Files: debian/build/obj/rtw88-generated/rtw8821c_table.c
 Copyright: 2018-2019 Realtek Corporation
 License: BSD-3-Clause
 
-Files: PIErtw88/rtw88_coex.c
+Files: PIErtw8733bu/r33_cam.c
+ PIErtw8733bu/r33_efuse.c
+ PIErtw88/rtw88_coex.c
  PIErtw88/source-notice-chip.txt
  PIErtw88/table_compat/main.h
  debian/build/obj/rtw88-generated/rtw88_channel.inc
@@ -353,7 +386,11 @@ Copyright: 2018-2019 Realtek Corporation
  2026 The Blueberry Pie OS Authors
 License: BSD-3-Clause
 
-Files: PIErtw88/rtw88_hw.c
+Files: PIErtw8733bu/r33_chip.c
+ PIErtw8733bu/r33_data.c
+ PIErtw8733bu/r33_rx.c
+ PIErtw8733bu/r33_tx.c
+ PIErtw88/rtw88_hw.c
  PIErtw88/rtw88_sdio.c
  PIErtw88/rtw88_wire.c
  PIErtw88/source-notice-registers.txt
@@ -364,7 +401,8 @@ Copyright: 2018-2019 Realtek Corporation
  2026 The Blueberry Pie OS Authors
 License: BSD-3-Clause
 
-Files: PIErtw88/rtw88_phy.c
+Files: PIErtw8733bu/r33_radio.c
+ PIErtw88/rtw88_phy.c
 Copyright: 2018-2021 Realtek Corporation
  2026 The Blueberry Pie OS Authors
 License: BSD-3-Clause
@@ -378,7 +416,8 @@ Files: src/rtw88/BSD-3-Clause
 Copyright: none
 License: BSD-3-Clause
 
-Files: debian/build/obj/rtw88-regulatory/rtw88_regulatory_data.h
+Files: debian/build/obj/rtw8733bu-regulatory/r33_regulatory_data.h
+ debian/build/obj/rtw88-regulatory/rtw88_regulatory_data.h
  src/wireless-regdb/LICENSE
  src/wireless-regdb/db.txt
 Copyright: 2008 Luis R. Rodriguez <mcgrof@gmail.com>

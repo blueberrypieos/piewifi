@@ -17,6 +17,7 @@
 #define PIE80211_CMD_COUNTRY		0x50570008
 #define PIE80211_CMD_WATCH		0x50570009
 #define PIE80211_CMD_RECOVER		0x5057000a
+#define PIE80211_CMD_RECOVERY_STATUS	0x5057000b
 
 #define PIE80211_SSID_MAX		32
 #define PIE80211_PSK_LEN		32
@@ -40,6 +41,18 @@
 #define PIE80211_PROBLEM_EAPOL_NOACK	4
 #define PIE80211_PROBLEM_HANDSHAKE	5
 #define PIE80211_PROBLEM_HANDSHAKE_TIMEOUT	6
+#define PIE80211_PROBLEM_HARDWARE_TIMEOUT	7
+#define PIE80211_PROBLEM_DRIVER		8
+#define PIE80211_PROBLEM_CHANNEL		9
+#define PIE80211_PROBLEM_ASSOCIATION	10
+
+#define PIE80211_RECOVERY_NONE		0
+#define PIE80211_RECOVERY_BEACONS	1
+#define PIE80211_RECOVERY_RECEIVE	2
+#define PIE80211_RECOVERY_ANSWERS	3
+#define PIE80211_RECOVERY_FIRMWARE	4
+#define PIE80211_RECOVERY_DRIVER	5
+#define PIE80211_RECOVERY_TRANSMIT	6
 
 struct pie80211_ssid {
 	uint8_t len;
@@ -89,6 +102,12 @@ struct pie80211_status {
 	uint32_t problem;
 	struct pie80211_ssid problem_ssid;
 	uint16_t tx_ba_tids;
+};
+
+struct pie80211_recovery_status {
+	uint32_t recoveries;
+	uint32_t recovery_reason;
+	uint32_t recovery_age;
 };
 
 struct pie80211_country {

@@ -9,7 +9,9 @@
 #include "retry.h"
 
 #define JOIN_MS		12000
+#define LOST_MS		30000
 #define FAST_REQUESTS	4
+#define FAILED_MS	60000
 #define SLOW_MS		600000
 
 int
@@ -34,7 +36,11 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 		return 0;
 	}
 	if (r->join_by == 0)
+		r->join_by = now + (r->linked ? LOST_MS : JOIN_MS);
+	if (st.start_error == 0 && now >= r->join_by && !r->joining && st.state >= PIE80211_STATE_AUTH) {
+		r->joining = 1;
 		r->join_by = now + JOIN_MS;
+	}
 	if (st.start_error == 0 && now < r->join_by) {
 		r->retry_at = 0;
 		return 1;
@@ -48,6 +54,8 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 			r->retry_at = now + r->delay * 1000;
 		}
 	}
+	if (st.start_error != 0 && r->requests >= FAST_REQUESTS && r->retry_at > r->requested_at + FAILED_MS)
+		r->retry_at = r->requested_at + FAILED_MS;
 	if (now < r->retry_at)
 		return 1;
 	if (!r->logged && st.start_error != 0)
@@ -70,8 +78,28 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 		r->retry_at = r->requests >= FAST_REQUESTS ? now + SLOW_MS : now + r->delay * 1000;
 		return 1;
 	}
-	r->linked = 0;
+	r->linked = r->joining = 0;
 	r->retry_at = 0;
 	r->join_by = now + JOIN_MS;
 	return 1;
+}
+
+int
+wifi_country_refused(int error)
+{
+	return error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP;
+}
+
+int
+wifi_status(struct pie80211_status *status,struct pie80211_recovery_status *recovery,
+    int (*call)(unsigned long,void *,size_t,int))
+{
+	memset(status,0,sizeof(*status));
+	if (call(PIE80211_CMD_STATUS,status,sizeof(*status),0) != 0) return -1;
+	if (recovery == NULL) return 0;
+	memset(recovery,0,sizeof(*recovery));
+	if (call(PIE80211_CMD_RECOVERY_STATUS,recovery,sizeof(*recovery),0) == 0) return 0;
+	if (errno != EOPNOTSUPP && errno != ENOTSUP && errno != EINVAL && errno != ENOTTY) return -1;
+	memset(recovery,0,sizeof(*recovery));
+	return 0;
 }

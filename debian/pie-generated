@@ -37,6 +37,7 @@ debian/build/obj/patched/sys/net80211/ieee80211_proto.h
 debian/build/obj/patched/sys/net80211/ieee80211_radiotap.h
 debian/build/obj/patched/sys/net80211/ieee80211_var.h
 debian/build/obj/patched/sys/sys/tree.h
+debian/build/obj/rtw8733bu-regulatory/r33_regulatory_data.h
 debian/build/obj/rtw88-generated/rtw8821c_table.c
 debian/build/obj/rtw88-generated/rtw8821c_table.h
 debian/build/obj/rtw88-generated/rtw88_channel.inc

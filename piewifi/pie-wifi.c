@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/sys_domain.h>
 #include <net/if.h>
 #include <net/net_kev.h>
@@ -248,7 +249,7 @@ cmd_join(const char *ssid, int open)
 {
 	struct net nets[NET_MAX], n;
 	size_t count;
-	char pass[128];
+	char pass[128] = {0};
 	int lock;
 
 	memset(&n, 0, sizeof(n));
@@ -258,8 +259,11 @@ cmd_join(const char *ssid, int open)
 	memcpy(n.ssid, ssid, n.ssid_len);
 	n.kind = NET_OPEN;
 	if (!open) {
-		if (readpassphrase("Passphrase: ", pass, sizeof(pass), RPP_REQUIRE_TTY) == NULL)
+		int input_flags = isatty(STDIN_FILENO) ? RPP_REQUIRE_TTY : RPP_STDIN;
+		if (readpassphrase("Passphrase: ", pass, sizeof(pass), input_flags) == NULL) {
+			net_wipe(pass,sizeof(pass));
 			err(1, "cannot read the passphrase");
+		}
 		if (!net_passphrase_ok(pass)) {
 			net_wipe(pass, sizeof(pass));
 			errx(1, "a passphrase has 8 to 63 printable characters");
@@ -324,6 +328,9 @@ cmd_list(void)
 }
 
 static int
+cmd_status(void);
+
+static int
 cmd_scan(void)
 {
 	static const char *const secs[] = { "open", "wpa2-psk", "other" };
@@ -343,6 +350,11 @@ cmd_scan(void)
 		err(1, NULL);
 	if (drv(PIE80211_CMD_NODES, nodes, sizeof(*nodes), 0) != 0)
 		err(1, "%s", wname());
+	if (nodes->count == 0) {
+		printf("No networks found.\n");
+		free(nodes);
+		return cmd_status();
+	}
 	for (i = 0; i < nodes->count && i < PIE80211_NODES_MAX; i++) {
 		ni = &nodes->nodes[i];
 		printf("%02x:%02x:%02x:%02x:%02x:%02x\t%u\t%d\t%s\t", ni->bssid[0], ni->bssid[1],
@@ -357,10 +369,9 @@ cmd_scan(void)
 }
 
 static int
-get_status(struct pie80211_status *st)
+get_status(struct pie80211_status *st, struct pie80211_recovery_status *recovery)
 {
-	memset(st, 0, sizeof(*st));
-	return drv(PIE80211_CMD_STATUS, st, sizeof(*st), 0);
+	return wifi_status(st, recovery, drv);
 }
 
 static void
@@ -388,20 +399,49 @@ cmd_status(void)
 		[PIE80211_PROBLEM_EAPOL_NOACK] = "the access point did not acknowledge a handshake frame",
 		[PIE80211_PROBLEM_HANDSHAKE] = "the network ended the WPA2 handshake: the passphrase may be wrong",
 		[PIE80211_PROBLEM_HANDSHAKE_TIMEOUT] = "the WPA2 handshake did not finish",
+		[PIE80211_PROBLEM_HARDWARE_TIMEOUT] = "the WiFi hardware timed out",
+		[PIE80211_PROBLEM_DRIVER] = "the WiFi driver failed",
+		[PIE80211_PROBLEM_CHANNEL] = "the country and factory plan do not allow transmitting on this channel",
+		[PIE80211_PROBLEM_ASSOCIATION] = "the network sent invalid association values",
+	};
+	static const char *const reasons[] = {
+		[PIE80211_RECOVERY_BEACONS] = "no beacons",
+		[PIE80211_RECOVERY_RECEIVE] = "nothing received",
+		[PIE80211_RECOVERY_ANSWERS] = "no answers",
+		[PIE80211_RECOVERY_FIRMWARE] = "the firmware stopped",
+		[PIE80211_RECOVERY_DRIVER] = "a driver error",
+		[PIE80211_RECOVERY_TRANSMIT] = "the access point does not hear the station",
 	};
 	struct pie80211_status st;
+	struct pie80211_recovery_status recovery;
 
-	if (get_status(&st) != 0)
+	if (get_status(&st, &recovery) != 0) {
+		int saved = errno, data_problem = 0;
+		size_t length = sizeof(data_problem);
+		if (ifname == NULL && sysctlbyname("debug.piewifi_data_problem",&data_problem,&length,NULL,0) == 0 &&
+		    length == sizeof(data_problem) && data_problem > 0) {
+			printf("state\tinit\nlink\tdown\nproblem\tthe WiFi data files are missing or too old\n");
+			return 0;
+		}
+		errno = saved;
 		err(1, "%s", wname());
+	}
 	printf("state\t%s\nlink\t%s\n", st.state <= PIE80211_STATE_RUN ? states[st.state] : "?",
 	    st.link_up ? "up" : "down");
 	if (st.problem != PIE80211_PROBLEM_NONE) {
 		printf("problem\t");
-		print_ssid(st.problem_ssid.bytes, st.problem_ssid.len < PIE80211_SSID_MAX ?
-		    st.problem_ssid.len : PIE80211_SSID_MAX);
-		printf(": %s\n", st.problem < sizeof(problems) / sizeof(problems[0]) ?
+		if (st.problem_ssid.len != 0) {
+			print_ssid(st.problem_ssid.bytes, st.problem_ssid.len < PIE80211_SSID_MAX ?
+			    st.problem_ssid.len : PIE80211_SSID_MAX);
+			printf(": ");
+		}
+		printf("%s\n", st.problem < sizeof(problems) / sizeof(problems[0]) ?
 		    problems[st.problem] : "an unknown problem");
 	}
+	if (recovery.recoveries != 0)
+		printf("recoveries\t%u, last %u s ago: %s\n", recovery.recoveries, recovery.recovery_age,
+		    recovery.recovery_reason < sizeof(reasons) / sizeof(reasons[0]) && reasons[recovery.recovery_reason] != NULL ?
+		    reasons[recovery.recovery_reason] : "unknown");
 	if (st.state != PIE80211_STATE_RUN)
 		return 0;
 	printf("ssid\t");
@@ -425,21 +465,33 @@ send_country(const char *code)
 	return drv(PIE80211_CMD_COUNTRY, &c, sizeof(c), 1);
 }
 
+static void country_said(char *, size_t, int, int);
+
 static int
 cmd_country(const char *code)
 {
 	char line[3];
-	int lock;
+	char message[256];
+	int lock, error;
 
 	if (strlen(code) != 2 || !isupper((unsigned char)code[0]) || !isupper((unsigned char)code[1]))
 		errx(1, "a country is two capital letters");
 	memcpy(line, code, 2);
 	line[2] = '\n';
 	lock = lock_networks();
+	error = send_country(code) != 0 ? errno : 0;
+	if (wifi_country_refused(error)) {
+		country_said(message, sizeof(message), error, 0);
+		warnx("%s", message);
+		close(lock);
+		return 1;
+	}
 	if (net_write_text(COUNTRY, line, sizeof(line)) != 0)
 		err(1, "%s", COUNTRY);
-	if (send_country(code) != 0)
-		warn("%s", wname());
+	if (error != 0) {
+		country_said(message, sizeof(message), error, 0);
+		warnx("%s", message);
+	}
 	close(lock);
 	return 0;
 }
@@ -504,6 +556,8 @@ country_said(char *buf, size_t len, int error, int infile)
 		snprintf(buf, len, "%s: not two capital letters", COUNTRY);
 	else if (infile)
 		snprintf(buf, len, "%s: %s", COUNTRY, strerror(error));
+	else if (error != EINVAL && wifi_country_refused(error) && is_wifi(wname()))
+		snprintf(buf, len, "%s: country: no channels allow transmitting with this country and factory plan", wname());
 	else
 		snprintf(buf, len, "%s: country: %s", wname(), strerror(error));
 }
@@ -896,7 +950,7 @@ cmd_wait(const char *arg)
 	if (*end != '\0' || secs < 0 || secs > 3600)
 		errx(1, "wait takes 0 to 3600 seconds");
 	for (ticks = secs * 4; ; ticks--) {
-		if (get_status(&st) == 0 && st.link_up)
+		if (get_status(&st, NULL) == 0 && st.link_up)
 			return 0;
 		if (ticks <= 0)
 			return 1;

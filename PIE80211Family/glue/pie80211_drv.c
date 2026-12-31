@@ -12,6 +12,7 @@
 #include "pie80211_ifops.h"
 
 #define DRV_DWELL_MSEC		200
+#define DRV_DWELL_HOME_MSEC	600
 #define DRV_RXQ_MAX		256
 #define DRV_PORT_SEC		10
 
@@ -31,6 +32,12 @@ struct pie80211_drv {
 	int d_narg;
 	int d_state_busy;
 	int d_state_again;
+	uint32_t d_state_problem;
+	int d_scan_only;
+	int d_group_ccmp;
+	struct ieee80211_key *d_group_hw[4], *d_group_pending[4];
+	uint64_t d_group_serial, d_group_generation[4], d_group_completed[4];
+	int d_group_error[4];
 	struct mbuf_list d_rxq;
 	struct ieee80211_key *d_hwkey;
 	struct ieee80211_key *d_keypend;
@@ -38,6 +45,8 @@ struct pie80211_drv {
 	uint64_t d_key_completed;
 	int d_key_error;
 	int d_start_error;
+	int d_failure_error;
+	uint64_t d_attempt,d_start_attempt,d_failure_attempt;
 	uint32_t d_problem;
 	uint8_t d_problem_ssid[IEEE80211_NWID_LEN];
 	uint8_t d_problem_len;
@@ -60,11 +69,16 @@ struct pie80211_drv {
 	struct timeout d_wd_to;
 	struct task d_state_task;
 	struct task d_start_task;
+	struct task d_failure_task;
 	struct task d_key_task;
 	struct task d_rx_task;
 	struct task d_lost_task;
 	struct task d_rejoin_task;
 	int d_rejoining;
+	u_int d_home_chan;
+	uint32_t d_recoveries;
+	uint32_t d_recovery_reason;
+	uint64_t d_recovery_ns;
 	struct task d_restart_task;
 	struct task d_fault_task;
 	struct task d_refuse_task;
@@ -113,6 +127,10 @@ drv_problem(struct pie80211_drv *d, uint32_t problem, const struct ieee80211_nod
 		[PIE80211_PROBLEM_EAPOL_NOACK] = "the access point did not acknowledge a handshake frame",
 		[PIE80211_PROBLEM_HANDSHAKE] = "the network ended the WPA2 handshake: the passphrase may be wrong",
 		[PIE80211_PROBLEM_HANDSHAKE_TIMEOUT] = "the WPA2 handshake did not finish",
+		[PIE80211_PROBLEM_HARDWARE_TIMEOUT] = "the WiFi hardware timed out",
+		[PIE80211_PROBLEM_DRIVER] = "the WiFi driver failed",
+		[PIE80211_PROBLEM_CHANNEL] = "the country and factory plan do not allow transmitting on this channel",
+		[PIE80211_PROBLEM_ASSOCIATION] = "the network sent invalid association values",
 	};
 	int same;
 
@@ -127,9 +145,11 @@ drv_problem(struct pie80211_drv *d, uint32_t problem, const struct ieee80211_nod
 	if (same || problem == PIE80211_PROBLEM_NONE || problem >= nitems(what))
 		return;
 	printf("%s: ", ifp->if_xname);
-	if (ni != NULL)
+	if (ni != NULL) {
 		ieee80211_print_essid(ni->ni_essid, ni->ni_esslen);
-	printf(": %s\n", what[problem]);
+		printf(": ");
+	}
+	printf("%s\n", what[problem]);
 }
 
 static void
@@ -179,6 +199,7 @@ drv_state_send(struct pie80211_drv *d)
 	d->d_state_again = 0;
 	pie80211_lock();
 	d->d_tx_rate = 0;
+	d->d_state_problem = PIE80211_PROBLEM_NONE;
 	pie80211_unlock();
 	d->d_rate_kbps = 0;
 	d->d_ops->set_state(d->d_softc, &st);
@@ -215,6 +236,37 @@ drv_next_key_generation(struct pie80211_drv *d)
 	return generation;
 }
 
+static uint64_t
+drv_group_generation(struct pie80211_drv *d, unsigned id)
+{
+	uint64_t generation;
+	pie80211_lock();
+	++d->d_group_serial;
+	generation = UINT64_C(0x8000000000000000) | (uint64_t)id << 56 |
+		(d->d_group_serial & UINT64_C(0x00ffffffffffffff));
+	d->d_group_generation[id] = generation;
+	d->d_group_completed[id] = 0;
+	pie80211_unlock();
+	return generation;
+}
+
+static void
+drv_drop_groups(struct pie80211_drv *d)
+{
+	for (unsigned id = 0; id < 4; ++id) {
+		struct ieee80211_key *k = d->d_group_hw[id] != NULL ?
+			d->d_group_hw[id] : d->d_group_pending[id];
+		struct pie80211_drv_key dk = {0};
+		if (k == NULL) continue;
+		dk.id = id;
+		dk.flags = PIE80211_DRV_KEY_GROUP;
+		dk.generation = drv_group_generation(d,id);
+		d->d_group_hw[id] = d->d_group_pending[id] = NULL;
+		d->d_ops->delete_key(d->d_softc,&dk);
+		explicit_bzero(k,sizeof(*k));
+	}
+}
+
 static void
 drv_drop_hwkey(struct pie80211_drv *d)
 {
@@ -222,6 +274,7 @@ drv_drop_hwkey(struct pie80211_drv *d)
 	struct pie80211_drv_key dk;
 
 	drv_next_key_generation(d);
+	drv_drop_groups(d);
 	if (k == NULL)
 		return;
 	memset(&dk, 0, sizeof(dk));
@@ -354,6 +407,8 @@ drv_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	struct pie80211_drv *d = (struct pie80211_drv *)ic;
 
 	KASSERT(!ISSET(ic->ic_caps, IEEE80211_C_MFP));
+	if (d->d_scan_only && nstate >= IEEE80211_S_AUTH)
+		return EOPNOTSUPP;
 	drv_check_handshake(d, ic, nstate);
 	timeout_del(&d->d_scan_to);
 	if (nstate != IEEE80211_S_RUN)
@@ -429,6 +484,15 @@ drv_rate_task(void *arg)
 	}
 }
 
+static int
+drv_dwell(struct pie80211_drv *d)
+{
+	struct ieee80211com *ic = &d->d_ic;
+
+	return d->d_home_chan != 0 && ic->ic_bss != NULL &&
+	    ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) == d->d_home_chan ? DRV_DWELL_HOME_MSEC : DRV_DWELL_MSEC;
+}
+
 static void
 drv_state_task(void *arg)
 {
@@ -436,6 +500,12 @@ drv_state_task(void *arg)
 	struct ieee80211com *ic = &d->d_ic;
 	struct ieee80211_node *ni;
 	enum ieee80211_state ostate;
+	uint32_t problem;
+
+	pie80211_lock();
+	problem = d->d_state_problem;
+	d->d_state_problem = PIE80211_PROBLEM_NONE;
+	pie80211_unlock();
 
 	d->d_state_busy = 0;
 	if (d->d_state_again) {
@@ -444,6 +514,20 @@ drv_state_task(void *arg)
 	}
 	if (!ISSET(ic->ic_if.if_flags, IFF_RUNNING))
 		return;
+	if (problem != PIE80211_PROBLEM_NONE) {
+		ni = ic->ic_bss;
+		drv_problem(d, problem, ni);
+		if (ni != NULL) {
+			struct ieee80211_node *tree = ieee80211_find_node(ic, ni->ni_macaddr);
+			if (tree != NULL)
+				tree->ni_fails++;
+		}
+		if (ic->ic_state == IEEE80211_S_SCAN)
+			ieee80211_begin_scan(&ic->ic_if);
+		else
+			ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+		return;
+	}
 	ostate = ic->ic_state;
 	(void)d->d_newstate(ic, d->d_nstate, d->d_narg);
 	ni = ic->ic_bss;
@@ -451,7 +535,9 @@ drv_state_task(void *arg)
 	    ISSET(ic->ic_flags, IEEE80211_F_RSNON) && ni != NULL && !ni->ni_port_valid)
 		d->d_port_deadline = pie80211_nsecuptime() + DRV_PORT_SEC * 1000000000ULL;
 	if (ic->ic_state == IEEE80211_S_SCAN && !d->d_state_busy)
-		timeout_add_msec(&d->d_scan_to, DRV_DWELL_MSEC);
+		timeout_add_msec(&d->d_scan_to, drv_dwell(d));
+	if (ic->ic_state == IEEE80211_S_RUN && ni != NULL)
+		d->d_home_chan = ieee80211_chan2ieee(ic, ni->ni_chan);
 	if (ic->ic_state == IEEE80211_S_RUN && d->d_problem != PIE80211_PROBLEM_NONE &&
 	    !ISSET(ic->ic_flags, IEEE80211_F_RSNON))
 		drv_problem(d, PIE80211_PROBLEM_NONE, NULL);
@@ -485,6 +571,8 @@ drv_refuse_task(void *arg)
 		ieee80211_begin_scan(&ic->ic_if);
 }
 
+static void drv_record_recovery(struct pie80211_drv *, uint32_t, int);
+
 static void
 drv_watchdog(void *arg)
 {
@@ -495,8 +583,11 @@ drv_watchdog(void *arg)
 
 	if (!ISSET(ifp->if_flags, IFF_RUNNING))
 		return;
-	if (ifp->if_timer > 0 && --ifp->if_timer == 0)
+	if (ifp->if_timer > 0 && --ifp->if_timer == 0) {
+		if (ic->ic_state == IEEE80211_S_RUN && ic->ic_mgt_timer == 1)
+			drv_record_recovery(d, PIE80211_RECOVERY_BEACONS, 1);
 		ieee80211_watchdog(ifp);
+	}
 	if (ic->ic_state == IEEE80211_S_RUN && ISSET(ic->ic_flags, IEEE80211_F_RSNON) &&
 	    ni != NULL && !ni->ni_port_valid) {
 		if (d->d_port_deadline != 0 && pie80211_nsecuptime() >= d->d_port_deadline) {
@@ -525,8 +616,26 @@ drv_set_key(struct ieee80211com *ic, struct ieee80211_node *ni, struct ieee80211
 		    PIE80211_PROBLEM_GROUP_CIPHER : PIE80211_PROBLEM_PAIRWISE_CIPHER, ni);
 		return EOPNOTSUPP;
 	}
-	if (ISSET(k->k_flags, IEEE80211_KEY_GROUP | IEEE80211_KEY_IGTK) || ni == NULL)
+	if (ISSET(k->k_flags, IEEE80211_KEY_IGTK) ||
+	    (ni == NULL && !ISSET(k->k_flags, IEEE80211_KEY_GROUP)))
 		return ieee80211_set_key(ic, ni, k);
+	if (ISSET(k->k_flags, IEEE80211_KEY_GROUP)) {
+		if (!d->d_group_ccmp) return ieee80211_set_key(ic,ni,k);
+		if (k->k_id > 3 || k->k_len != 16) return EINVAL;
+		memset(&dk,0,sizeof(dk));
+		memset(dk.addr,255,sizeof(dk.addr));
+		dk.id = k->k_id;
+		dk.flags = PIE80211_DRV_KEY_GROUP;
+		dk.len = 16;
+		memcpy(dk.key,k->k_key,16);
+		dk.rsc = k->k_rsc[0]; dk.tsc = k->k_tsc;
+		dk.generation = drv_group_generation(d,k->k_id);
+		d->d_group_hw[k->k_id] = NULL;
+		d->d_group_pending[k->k_id] = k;
+		d->d_ops->set_key(d->d_softc,&dk);
+		explicit_bzero(&dk,sizeof(dk));
+		return EBUSY;
+	}
 	memset(&dk, 0, sizeof(dk));
 	memcpy(dk.addr, ni->ni_macaddr, sizeof(dk.addr));
 	dk.len = (uint8_t)MIN(k->k_len, sizeof(dk.key));
@@ -547,6 +656,15 @@ drv_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni, struct ieee80
 	struct pie80211_drv *d = (struct pie80211_drv *)ic;
 	struct pie80211_drv_key dk;
 
+	if (d->d_group_ccmp && ISSET(k->k_flags,IEEE80211_KEY_GROUP) && k->k_id < 4) {
+		unsigned id = k->k_id;
+		memset(&dk,0,sizeof(dk)); dk.id = id; dk.flags = PIE80211_DRV_KEY_GROUP;
+		dk.generation = drv_group_generation(d,id);
+		d->d_group_hw[id] = d->d_group_pending[id] = NULL;
+		d->d_ops->delete_key(d->d_softc,&dk);
+		explicit_bzero(k,sizeof(*k));
+		return;
+	}
 	if (k != d->d_hwkey && k != d->d_keypend) {
 		ieee80211_delete_key(ic, ni, k);
 		return;
@@ -566,31 +684,40 @@ drv_key_task(void *arg)
 	struct pie80211_drv *d = arg;
 	struct ieee80211com *ic = &d->d_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
-	struct ieee80211_key *k = d->d_keypend;
-	int error;
-
+	int error = 0;
+	if (ni == NULL || ic->ic_state != IEEE80211_S_RUN) return;
 	pie80211_lock();
-	if (d->d_key_completed == 0 || d->d_key_completed != d->d_key_generation) {
-		pie80211_unlock();
-		return;
+	if (d->d_key_completed != 0 && d->d_key_completed == d->d_key_generation) {
+		d->d_key_completed = 0;
+		if (d->d_keypend == &ni->ni_pairwise_key) {
+			error = d->d_key_error;
+			if (error == 0) d->d_hwkey = d->d_keypend;
+			d->d_keypend = NULL;
+		}
 	}
-	error = d->d_key_error;
-	d->d_key_completed = 0;
+	for (unsigned id = 0; id < 4; ++id) {
+		if (d->d_group_completed[id] == 0 ||
+			d->d_group_completed[id] != d->d_group_generation[id]) continue;
+		d->d_group_completed[id] = 0;
+		if (d->d_group_pending[id] != NULL) {
+			if (d->d_group_error[id] != 0) error = d->d_group_error[id];
+			else d->d_group_hw[id] = d->d_group_pending[id];
+		}
+		d->d_group_pending[id] = NULL;
+	}
 	pie80211_unlock();
-	d->d_keypend = NULL;
-	if (k == NULL || ni == NULL || k != &ni->ni_pairwise_key || ic->ic_state != IEEE80211_S_RUN)
-		return;
 	if (error != 0) {
-		drv_problem(d, PIE80211_PROBLEM_KEY_INSTALL, ni);
-		IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
-		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+		drv_problem(d,PIE80211_PROBLEM_KEY_INSTALL,ni);
+		IEEE80211_SEND_MGMT(ic,ni,IEEE80211_FC0_SUBTYPE_DEAUTH,IEEE80211_REASON_AUTH_LEAVE);
+		ieee80211_new_state(ic,IEEE80211_S_SCAN,-1);
 		return;
 	}
-	d->d_hwkey = k;
-	if (ISSET(ni->ni_flags, IEEE80211_NODE_TXRXPROT) && !ni->ni_port_valid) {
+	if (d->d_hwkey == NULL || d->d_keypend != NULL) return;
+	for (unsigned id = 0; id < 4; ++id) if (d->d_group_pending[id] != NULL) return;
+	if (ISSET(ni->ni_flags,IEEE80211_NODE_TXRXPROT) && !ni->ni_port_valid) {
 		ni->ni_port_valid = 1;
-		ieee80211_set_link_state(ic, LINK_STATE_UP);
-		drv_problem(d, PIE80211_PROBLEM_NONE, NULL);
+		ieee80211_set_link_state(ic,LINK_STATE_UP);
+		drv_problem(d,PIE80211_PROBLEM_NONE,NULL);
 	}
 }
 
@@ -751,6 +878,7 @@ drv_rx_key_valid(struct ifnet *ifp, struct mbuf *m)
 	struct pie80211_drv *d = ifp->if_pie_arg;
 
 	return !ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_KEY_GENERATION) ||
+	    ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_GROUP_KEY) ||
 	    (m->m_pkthdr.ph_key_generation != 0 &&
 	    m->m_pkthdr.ph_key_generation == d->d_key_generation);
 }
@@ -786,16 +914,30 @@ drv_rx_one(struct pie80211_drv *d, struct mbuf *m, struct mbuf_list *ml)
 	if (m->m_pkthdr.ph_freq != 0)
 		rxi.rxi_chan = (uint8_t)ieee80211_mhz2ieee(m->m_pkthdr.ph_freq, 0);
 	ni = ieee80211_find_rxnode(ic, wh);
+	if (d->d_group_ccmp && ISSET(wh->i_fc[1],IEEE80211_FC1_PROTECTED) &&
+	    !ISSET(m->m_pkthdr.ph_rxflags,PIE80211_DRV_RX_DECRYPTED)) {
+		ic->ic_stats.is_rx_wepfail++;
+		m_freem(m); ieee80211_release_node(ic,ni); return;
+	}
 	if (ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_DECRYPTED)) {
 		hdrlen = ieee80211_get_hdrlen(wh);
-		k = ieee80211_get_rxkey(ic, m, ni);
-		if (k == NULL || k != d->d_hwkey || k->k_cipher != IEEE80211_CIPHER_CCMP ||
-		    !ISSET(wh->i_fc[1], IEEE80211_FC1_PROTECTED) ||
-		    m->m_pkthdr.len < hdrlen + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN) {
+		if (!ISSET(wh->i_fc[1],IEEE80211_FC1_PROTECTED) ||
+		    m->m_pkthdr.len < hdrlen+IEEE80211_CCMP_HDRLEN+IEEE80211_CCMP_MICLEN) {
 			ic->ic_stats.is_rx_wepfail++;
-			m_freem(m);
-			ieee80211_release_node(ic, ni);
-			return;
+			m_freem(m); ieee80211_release_node(ic,ni); return;
+		}
+		m = m_pullup(m,hdrlen+IEEE80211_CCMP_HDRLEN);
+		if (m == NULL) { ieee80211_release_node(ic,ni); return; }
+		wh = mtod(m,struct ieee80211_frame *);
+		k = ieee80211_get_rxkey(ic,m,ni);
+		int group = ISSET(m->m_pkthdr.ph_rxflags,PIE80211_DRV_RX_GROUP_KEY);
+		int valid = k != NULL && (group ? d->d_group_ccmp && IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+		    ISSET(m->m_pkthdr.ph_rxflags,PIE80211_DRV_RX_KEY_GENERATION) && k->k_id < 4 &&
+		    k == d->d_group_hw[k->k_id] && m->m_pkthdr.ph_key_generation == d->d_group_generation[k->k_id] :
+		    k == d->d_hwkey);
+		if (!valid || k->k_cipher != IEEE80211_CIPHER_CCMP) {
+			ic->ic_stats.is_rx_wepfail++;
+			m_freem(m); ieee80211_release_node(ic,ni); return;
 		}
 		m_adj(m, -IEEE80211_CCMP_MICLEN);
 		rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
@@ -856,6 +998,32 @@ drv_if_link(struct ifnet *ifp)
 }
 
 static void
+drv_failure(struct pie80211_drv *d,int error)
+{
+	pie80211_lock();
+	d->d_start_error = error;
+	pie80211_unlock();
+	task_del(systq,&d->d_start_task);
+	task_del(systq,&d->d_state_task);
+	task_del(systq,&d->d_rejoin_task);
+	task_del(systq,&d->d_restart_task);
+	pie80211_drv_down(d);
+	CLR(d->d_ic.ic_if.if_flags,IFF_UP|IFF_RUNNING);
+	drv_problem(d,error == ETIMEDOUT ? PIE80211_PROBLEM_HARDWARE_TIMEOUT : PIE80211_PROBLEM_DRIVER,NULL);
+}
+
+static void
+drv_failure_task(void *arg)
+{
+	struct pie80211_drv *d = arg;
+	pie80211_lock();
+	int error = d->d_failure_error;
+	uint64_t attempt = d->d_failure_attempt;
+	pie80211_unlock();
+	if (error != 0 && attempt == d->d_attempt) drv_failure(d,error);
+}
+
+static void
 drv_start_task(void *arg)
 {
 	struct pie80211_drv *d = arg;
@@ -864,12 +1032,20 @@ drv_start_task(void *arg)
 
 	if (!ISSET(ifp->if_flags, IFF_UP) || ISSET(ifp->if_flags, IFF_RUNNING))
 		return;
-	if (d->d_start_error != 0) {
-		printf("%s: the driver did not start: error %d\n", ifp->if_xname, d->d_start_error);
+	pie80211_lock();
+	int error = d->d_start_error;
+	int current = d->d_start_attempt == d->d_attempt;
+	pie80211_unlock();
+	if (!current)
+		return;
+	if (error != 0) {
+		printf("%s: the driver did not start: error %d\n", ifp->if_xname, error);
 		if (d->d_reset_start == NULL)
-			CLR(ifp->if_flags, IFF_UP);
+			drv_failure(d, error);
 		return;
 	}
+	if (d->d_problem == PIE80211_PROBLEM_HARDWARE_TIMEOUT || d->d_problem == PIE80211_PROBLEM_DRIVER)
+		drv_problem(d,PIE80211_PROBLEM_NONE,NULL);
 	SET(ifp->if_flags, IFF_RUNNING);
 	pie80211_drv_tx_flow(d, 0);
 	timeout_add_sec(&d->d_wd_to, 1);
@@ -1184,11 +1360,14 @@ drv_attach_gated(void *arg)
 	ic->ic_updateedca = drv_updateedca;
 	ieee80211_media_init(ifp, ieee80211_media_change, ieee80211_media_status);
 	d->d_ops = a->ops;
+	d->d_scan_only = ISSET(desc->caps, PIE80211_DRV_CAP_SCAN_ONLY);
+	d->d_group_ccmp = ISSET(desc->caps, PIE80211_DRV_CAP_GROUP_CCMP);
 	d->d_softc = a->softc;
 	timeout_set(&d->d_scan_to, drv_scan_next, d);
 	timeout_set(&d->d_wd_to, drv_watchdog, d);
 	task_set(&d->d_state_task, drv_state_task, d);
 	task_set(&d->d_start_task, drv_start_task, d);
+	task_set(&d->d_failure_task, drv_failure_task, d);
 	task_set(&d->d_key_task, drv_key_task, d);
 	task_set(&d->d_rx_task, drv_rx_task, d);
 	task_set(&d->d_lost_task, drv_lost_task, d);
@@ -1227,6 +1406,7 @@ drv_detach_gated(void *arg)
 	pie80211_drv_down(d);
 	task_del(systq, &d->d_state_task);
 	task_del(systq, &d->d_start_task);
+	task_del(systq, &d->d_failure_task);
 	task_del(systq, &d->d_key_task);
 	task_del(systq, &d->d_rx_task);
 	task_del(systq, &d->d_lost_task);
@@ -1366,8 +1546,12 @@ drv_up(struct pie80211_drv *d, void (*start)(void *))
 		return 0;
 	pie80211_lock();
 	faulted = d->d_no_leave && d->d_faulted;
-	if (!faulted)
-		d->d_start_error = 0;
+	if (!faulted) {
+		if (++d->d_attempt == 0)
+			++d->d_attempt;
+		d->d_start_error = d->d_failure_error = 0;
+		d->d_start_attempt = 0;
+	}
 	pie80211_unlock();
 	if (faulted)
 		return ENXIO;
@@ -1411,6 +1595,7 @@ pie80211_drv_down(struct pie80211_drv *d)
 	if (!ISSET(ifp->if_flags, IFF_UP))
 		return;
 	CLR(ifp->if_flags, IFF_UP | IFF_RUNNING);
+	task_del(systq,&d->d_start_task);
 	timeout_del(&d->d_scan_to);
 	timeout_del(&d->d_wd_to);
 	d->d_state_busy = d->d_state_again = 0;
@@ -1419,6 +1604,7 @@ pie80211_drv_down(struct pie80211_drv *d)
 		(void)d->d_newstate(ic, IEEE80211_S_INIT, -1);
 	pie80211_lock();
 	d->d_tx_rate = 0;
+	++d->d_attempt;
 	pie80211_ml_purge(&d->d_rxq);
 	pie80211_unlock();
 	pie80211_ml_purge(&ifp->if_snd.q_pkts);
@@ -1458,6 +1644,7 @@ static const struct {
 	{ PIE80211_CMD_COUNTRY, sizeof(struct pie80211_country), 1, 1 },
 	{ PIE80211_CMD_WATCH, sizeof(struct pie80211_watch), 0, 1 },
 	{ PIE80211_CMD_RECOVER, 0, 1, 1 },
+	{ PIE80211_CMD_RECOVERY_STATUS, sizeof(struct pie80211_recovery_status), 0, 0 },
 };
 
 int
@@ -1486,6 +1673,19 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 	int8_t rssi;
 	int error;
 
+	if (cmd == PIE80211_CMD_RECOVERY_STATUS) {
+		struct pie80211_recovery_status *recovery = data;
+		if (len != sizeof(*recovery))
+			return EINVAL;
+		memset(recovery, 0, sizeof(*recovery));
+		pie80211_lock();
+		recovery->recoveries = d->d_recoveries;
+		recovery->recovery_reason = d->d_recovery_reason;
+		if (d->d_recoveries != 0)
+			recovery->recovery_age = (uint32_t)((pie80211_nsecuptime() - d->d_recovery_ns) / 1000000000);
+		pie80211_unlock();
+		return 0;
+	}
 	if (cmd == PIE80211_CMD_WATCH || cmd == PIE80211_CMD_RECOVER) {
 		if (d->d_reset_start == NULL)
 			return EOPNOTSUPP;
@@ -1513,6 +1713,8 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 		task_del(systq, &d->d_rejoin_task);
 		return drv_up(d, d->d_reset_start);
 	}
+	if (d->d_scan_only && cmd == PIE80211_CMD_JOIN_ADD)
+		return EOPNOTSUPP;
 	if (cmd == PIE80211_CMD_COUNTRY) {
 		if (len != sizeof(*c))
 			return EINVAL;
@@ -1549,13 +1751,59 @@ pie80211_drv_started(struct pie80211_drv *d, int error)
 {
 	pie80211_lock();
 	d->d_start_error = error;
+	d->d_start_attempt = d->d_attempt;
 	pie80211_unlock();
 	task_add(systq, &d->d_start_task);
+}
+
+uint64_t
+pie80211_drv_start_token(struct pie80211_drv *d)
+{
+	pie80211_lock();
+	uint64_t token = d->d_attempt;
+	pie80211_unlock();
+	return token;
+}
+
+void
+pie80211_drv_started_token(struct pie80211_drv *d,uint64_t token,int error)
+{
+	pie80211_lock();
+	int current = token != 0 && token == d->d_attempt;
+	if (current) {
+		d->d_start_error = error;
+		d->d_start_attempt = token;
+	}
+	pie80211_unlock();
+	if (current) task_add(systq,&d->d_start_task);
+}
+
+void
+pie80211_drv_failed_token(struct pie80211_drv *d,uint64_t token,int error)
+{
+	if (d == NULL || d->d_fmops != NULL || error == 0) return;
+	pie80211_lock();
+	int current = token != 0 && token == d->d_attempt;
+	if (current) {
+		d->d_start_error = d->d_failure_error = error;
+		d->d_failure_attempt = token;
+	}
+	pie80211_unlock();
+	if (current) task_add(systq,&d->d_failure_task);
 }
 
 void
 pie80211_drv_state_done(struct pie80211_drv *d)
 {
+	task_add(systq, &d->d_state_task);
+}
+
+void
+pie80211_drv_state_failed(struct pie80211_drv *d, uint32_t problem)
+{
+	pie80211_lock();
+	d->d_state_problem = problem;
+	pie80211_unlock();
 	task_add(systq, &d->d_state_task);
 }
 
@@ -1569,6 +1817,13 @@ pie80211_drv_key_done_generation(struct pie80211_drv *d, uint64_t generation, in
 		d->d_key_completed = generation;
 		d->d_key_error = error;
 		queued = 1;
+	}
+	for (unsigned id = 0; id < 4; ++id) {
+		if (generation != 0 && generation == d->d_group_generation[id]) {
+			d->d_group_completed[id] = generation;
+			d->d_group_error[id] = error;
+			queued = 1;
+		}
 	}
 	pie80211_unlock();
 	if (queued)
@@ -1666,6 +1921,35 @@ void
 pie80211_drv_restart(struct pie80211_drv *d)
 {
 	task_add(systq, &d->d_restart_task);
+}
+
+static void
+drv_record_recovery(struct pie80211_drv *d, uint32_t reason, int rejoin)
+{
+	static const char *const what[] = {
+		[PIE80211_RECOVERY_BEACONS] = "no beacons",
+		[PIE80211_RECOVERY_RECEIVE] = "nothing received",
+		[PIE80211_RECOVERY_ANSWERS] = "no answers",
+		[PIE80211_RECOVERY_FIRMWARE] = "the firmware stopped",
+		[PIE80211_RECOVERY_DRIVER] = "a driver error",
+		[PIE80211_RECOVERY_TRANSMIT] = "the access point does not hear the station",
+	};
+
+	pie80211_lock();
+	d->d_recoveries++;
+	d->d_recovery_reason = reason;
+	d->d_recovery_ns = pie80211_nsecuptime();
+	pie80211_unlock();
+	printf("%.15s: %s: %s\n", d->d_icp->ic_if.if_xname, reason < nitems(what) && what[reason] != NULL ?
+	    what[reason] : "unknown", rejoin ? "joining again" : "restarting the radio");
+}
+
+void
+pie80211_drv_recovery(struct pie80211_drv *d, uint32_t reason, int rejoin)
+{
+	drv_record_recovery(d, reason, rejoin);
+	if (rejoin)
+		task_add(systq, &d->d_rejoin_task);
 }
 
 void
