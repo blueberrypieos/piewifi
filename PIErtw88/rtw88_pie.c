@@ -108,6 +108,7 @@ struct rtw88_pie {
 	char country[2];
 	char hardware_country[2];
 	char pending_country[2];
+	uint32_t icv_errors;
 	struct pie80211_drv_state state;
 	struct pie80211_drv_key key;
 	struct pie80211_drv_edca edca[4];
@@ -527,6 +528,11 @@ set_country(void *arg, const char country[2])
 		rtw88_os_unlock(pie->os);
 		return ENETDOWN;
 	}
+	/* In force already, and no other one is on its way. */
+	if ((pie->pending & P_COUNTRY) == 0 && memcmp(pie->country, country, sizeof(pie->country)) == 0) {
+		rtw88_os_unlock(pie->os);
+		return 0;
+	}
 	memcpy(pie->pending_country, country, sizeof(pie->pending_country));
 	pie->pending |= P_COUNTRY;
 	pie->paused = true;
@@ -602,6 +608,10 @@ receive(void *arg, const struct rtw88_rx_packet *packet)
 			}
 			rtw88_os_unlock(pie->os);
 		}
+		return 0;
+	}
+	if (packet->icv_error) {
+		pie->icv_errors++;
 		return 0;
 	}
 	if (!pie->up || (packet->decrypted && !pie->hw.key_valid))

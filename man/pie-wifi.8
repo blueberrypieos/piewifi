@@ -79,6 +79,11 @@ ask for its passphrase on the terminal, without echo.
 If standard input is redirected, read the passphrase from it instead.
 A passphrase has 8 to 63 printable ASCII characters.
 A stored network of the same SSID is replaced.
+If the link uses it and its passphrase is another one, the link goes down
+and comes up with the new one.
+A link to another network ends, and the kernel looks for the stored
+networks again.
+It joins the best one that it finds.
 .It Cm forget Ar ssid
 Remove a stored network, and take it from the kernel.
 .It Cm list
@@ -134,6 +139,8 @@ limits of the country, so for some countries the power stays the same.
 .It Cm load
 Give the stored country and networks to the kernel, in place of the
 networks it has.
+The link stays up if the country and its network have not changed, also
+when other networks have.
 .It Cm import Ar file
 Store the networks of a setup file, then delete the file.
 The file has an

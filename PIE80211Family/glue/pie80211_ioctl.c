@@ -32,15 +32,55 @@ ieee80211_disable_rsn(struct ieee80211com *ic)
 }
 
 static int
-join_add(struct ieee80211com *ic, const struct pie80211_join_req *req)
+join_same(const struct ieee80211_ess *ess, const struct pie80211_join_req *req)
+{
+	if (!ISSET(ess->flags, IEEE80211_F_RSNON))
+		return req->security == PIE80211_SEC_OPEN;
+	return req->security == PIE80211_SEC_WPA2_PSK && memcmp(ess->psk, req->psk, sizeof(ess->psk)) == 0;
+}
+
+/* The network that net80211 has chosen, with a copy of its key. */
+static int
+join_current(const struct ieee80211com *ic, const struct pie80211_join_req *req)
+{
+	return ic->ic_des_esslen == req->ssid.len &&
+	    memcmp(ic->ic_des_essid, req->ssid.bytes, req->ssid.len) == 0;
+}
+
+/*
+ * No network is chosen until the next scan ends, which sets the flags and the
+ * key anew. Until the driver has left the old network, its flags and its key
+ * stay, so that the link stays protected. Then pie80211_ioctl_settle() clears
+ * them.
+ */
+static void
+join_deselect(struct ieee80211com *ic)
+{
+	memset(ic->ic_des_essid, 0, sizeof(ic->ic_des_essid));
+	ic->ic_des_esslen = 0;
+}
+
+void
+pie80211_ioctl_settle(struct ieee80211com *ic)
+{
+	if (ic->ic_des_esslen == 0 && ISSET(ic->ic_flags, IEEE80211_F_RSNON))
+		ieee80211_deselect_ess(ic);
+}
+
+static int
+join_add(struct ieee80211com *ic, const struct pie80211_join_req *req, int stored)
 {
 	struct ieee80211_join join;
 	struct ieee80211_wpaparams *wpa = &join.i_wpaparams;
+	struct ieee80211_ess *ess;
 	int error;
 
 	if (req->ssid.len == 0 || req->ssid.len > PIE80211_SSID_MAX ||
 	    (req->security != PIE80211_SEC_OPEN && req->security != PIE80211_SEC_WPA2_PSK))
 		return EINVAL;
+	ess = ieee80211_get_ess(ic, (const char *)req->ssid.bytes, req->ssid.len);
+	if (ess != NULL && join_same(ess, req))
+		return stored || join_current(ic, req) ? 0 : ENETRESET;
 	memset(&join, 0, sizeof(join));
 	join.i_len = req->ssid.len;
 	memcpy(join.i_nwid, req->ssid.bytes, req->ssid.len);
@@ -59,6 +99,10 @@ join_add(struct ieee80211com *ic, const struct pie80211_join_req *req)
 	if (error != 0)
 		return error;
 	SET(ic->ic_flags, IEEE80211_F_AUTO_JOIN);
+	if (join_current(ic, req))
+		join_deselect(ic);
+	else if (stored && ic->ic_if.if_link_state == LINK_STATE_UP)
+		return 0;
 	return ENETRESET;
 }
 
@@ -71,12 +115,11 @@ join_del(struct ieee80211com *ic, const struct pie80211_join_req *req)
 		return EINVAL;
 	if (ieee80211_get_ess(ic, (const char *)req->ssid.bytes, req->ssid.len) == NULL)
 		return ESRCH;
-	current = ic->ic_des_esslen == req->ssid.len &&
-	    memcmp(ic->ic_des_essid, req->ssid.bytes, req->ssid.len) == 0;
+	current = join_current(ic, req);
 	ieee80211_del_ess(ic, (char *)(uintptr_t)req->ssid.bytes, req->ssid.len, 0);
 	if (!current)
 		return 0;
-	ieee80211_deselect_ess(ic);
+	join_deselect(ic);
 	return ENETRESET;
 }
 
@@ -179,12 +222,14 @@ pie80211_ioctl(struct pie80211_com *com, uint32_t cmd, void *data, size_t len)
 
 	switch (cmd) {
 	case PIE80211_CMD_JOIN_ADD:
-		return len == sizeof(struct pie80211_join_req) ? join_add(ic, data) : EINVAL;
+	case PIE80211_CMD_JOIN_STORED:
+		return len == sizeof(struct pie80211_join_req) ?
+		    join_add(ic, data, cmd == PIE80211_CMD_JOIN_STORED) : EINVAL;
 	case PIE80211_CMD_JOIN_DEL:
 		return len == sizeof(struct pie80211_join_req) ? join_del(ic, data) : EINVAL;
 	case PIE80211_CMD_JOIN_FLUSH:
 		ieee80211_del_ess(ic, NULL, 0, 1);
-		ieee80211_deselect_ess(ic);
+		join_deselect(ic);
 		return ENETRESET;
 	case PIE80211_CMD_JOIN_LIST:
 		return len == sizeof(struct pie80211_join_list) ? join_list(ic, data) : EINVAL;

@@ -8,6 +8,7 @@
  * Modified 2026-12-06: Send station media and rate commands through firmware mailboxes for PIE.
  * Modified 2026-12-06: Pass the negotiated short guard interval to rate commands for PIE.
  * Modified 2026-12-06: Report a timeout when transmit queues do not drain on PIE.
+ * Modified 2026-12-31: Leave group frames to net80211 and keep the group key slots of the chip empty.
  */
 #include <errno.h>
 #include <string.h>
@@ -544,16 +545,22 @@ rtw88_tx_quiesce(struct rtw88_hw *hw)
 	return hw->error != 0 ? hw->error : empty ? 0 : ETIMEDOUT;
 }
 
+static int
+key_word(struct rtw88_hw *hw, unsigned int slot, unsigned int word, uint32_t value)
+{
+	rtw88_write32(hw, RTW_SEC_WRITE_REG, value);
+	rtw88_write32(hw, RTW_SEC_CMD_REG,
+	    RTW_SEC_CMD_WRITE_ENABLE | RTW_SEC_CMD_POLLING | (slot << RTW_SEC_CAM_ENTRY_SHIFT) | word);
+	return rtw88_poll(hw, RTW_SEC_CMD_REG, RTW_SEC_CMD_POLLING, 0, 4, 1, 10000);
+}
+
 int
 rtw88_key_clear(struct rtw88_hw *hw)
 {
 	unsigned int word;
 	hw->key_valid = false;
 	for (word = 0; word < 8; word++) {
-		rtw88_write32(hw, RTW_SEC_WRITE_REG, 0);
-		rtw88_write32(hw, RTW_SEC_CMD_REG,
-		    RTW_SEC_CMD_WRITE_ENABLE | RTW_SEC_CMD_POLLING | (4U << RTW_SEC_CAM_ENTRY_SHIFT) | word);
-		if (rtw88_poll(hw, RTW_SEC_CMD_REG, RTW_SEC_CMD_POLLING, 0, 4, 1, 10000) != 0)
+		if (key_word(hw, RTW_SEC_DEFAULT_KEY_NUM, word, 0) != 0)
 			return hw->error != 0 ? hw->error : ETIMEDOUT;
 	}
 	hw->key_valid = false;
@@ -565,6 +572,14 @@ rtw88_key(struct rtw88_hw *hw, const uint8_t addr[6], const uint8_t key[16])
 {
 	uint32_t content[8];
 	int i, error = rtw88_key_clear(hw);
+	/*
+	 * The chip looks for the key of a group frame in slots 0 to 3, by key id.
+	 * They hold none, whatever was there before, so that it leaves these
+	 * frames as they are for net80211, which has the group keys. The first
+	 * word has the bit that makes a slot valid.
+	 */
+	for (i = 0; i < RTW_SEC_DEFAULT_KEY_NUM && error == 0; i++)
+		error = key_word(hw, (unsigned int)i, 0, 0);
 	if (error != 0)
 		return error;
 	memset(content, 0, sizeof(content));
@@ -573,10 +588,7 @@ rtw88_key(struct rtw88_hw *hw, const uint8_t addr[6], const uint8_t key[16])
 	for (i = 0; i < 4; i++)
 		content[i + 2] = rtw88_get32(key + 4 * i);
 	for (i = 7; i >= 0; i--) {
-		rtw88_write32(hw, RTW_SEC_WRITE_REG, content[i]);
-		rtw88_write32(hw, RTW_SEC_CMD_REG,
-		    RTW_SEC_CMD_WRITE_ENABLE | RTW_SEC_CMD_POLLING | (4U << RTW_SEC_CAM_ENTRY_SHIFT) | (unsigned int)i);
-		error = rtw88_poll(hw, RTW_SEC_CMD_REG, RTW_SEC_CMD_POLLING, 0, 4, 1, 10000);
+		error = key_word(hw, RTW_SEC_DEFAULT_KEY_NUM, (unsigned int)i, content[i]);
 		if (error != 0)
 			break;
 	}
@@ -585,7 +597,7 @@ rtw88_key(struct rtw88_hw *hw, const uint8_t addr[6], const uint8_t key[16])
 	if (error != 0)
 		return error;
 	rtw_write32_set(hw, REG_CR, RTW_SEC_ENGINE_EN);
-	rtw_write8_set(hw, RTW_SEC_CONFIG, RTW_SEC_TX_DEC_EN | RTW_SEC_RX_DEC_EN);
+	rtw_write8_set(hw, RTW_SEC_CONFIG, RTW_SEC_TX_DEC_EN | RTW_SEC_RX_DEC_EN | RTW_SEC_RX_BC_USE_DK);
 	hw->key_valid = hw->error == 0;
 	return hw->error;
 }

@@ -1,3 +1,23 @@
+piewifi (10) blueberry-pie-os; urgency=medium
+
+  * PIEqwx tries the next access point of a network when one does not
+    answer. The log names the channel and the signal of the silent one.
+  * When a network ends the WPA2 handshake, pie-wifi status and the log no
+    longer blame the passphrase if the last link came up with it.
+  * pie-wifi join uses a new passphrase for the network in use at once.
+  * pie-wifi load and pie-wifi watch keep the link if the country and its
+    network have not changed, also when other networks have.
+  * When the network in use is forgotten or changes, a WPA2 link keeps its
+    key until the driver has left it. Data is taken only while the link is
+    up.
+  * PIErtw88 receives broadcast and multicast frames on WPA2 networks, so
+    that the RG353V gets its address also where the DHCP server answers by
+    broadcast.
+  * PIErtw8733bu sends again after a change of the country while its send
+    queue was full.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 18:04:59 +0000
+
 piewifi (9) blueberry-pie-os; urgency=medium
 
   * PIEqwx drives the QCA6390 PCI Express WiFi chip, as on the Mangmi

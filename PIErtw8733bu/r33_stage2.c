@@ -235,11 +235,14 @@ family_country(void *arg,const char country[2])
 	uint16_t frequencies[14]; size_t count;
 	int error = r33_domain_channels(country,f->factory_country,frequencies,&count);
 	if (error != 0) return error;
+	uint32_t request = (unsigned char)country[0] | (uint32_t)(unsigned char)country[1] << 8;
 	f->hooks.lock(f->hooks.context);
 	if (f->closing || f->faulted) error = ENXIO;
-	else {
+	/* In force already, and no other one is on its way. */
+	else if (request != f->country_request || memcmp(f->country,country,2) != 0 ||
+	    (__atomic_load_n(&f->pending,__ATOMIC_ACQUIRE) & P_COUNTRY) != 0) {
 		++f->epoch;
-		f->country_request = (unsigned char)country[0] | (uint32_t)(unsigned char)country[1] << 8;
+		f->country_request = request;
 		pending(f,P_COUNTRY);
 	}
 	f->hooks.unlock(f->hooks.context);
@@ -689,7 +692,12 @@ r33_family_work(struct r33_family *f)
 		struct pie80211_drv_chan allowed[14]; size_t count;
 		char country[2] = {(char)requested,(char)(requested >> 8)};
 		error = channels(f,country,allowed,&count);
-		if (error == 0) { memcpy(f->country,country,2); error = pie80211_drv_channels(f->driver,allowed,count); }
+		if (error == 0) error = pie80211_drv_channels(f->driver,allowed,count);
+		if (error == 0) {
+			f->hooks.lock(f->hooks.context);
+			memcpy(f->country,country,2);
+			f->hooks.unlock(f->hooks.context);
+		}
 		if (error != 0) r33_family_fault(f,error);
 		return;
 	}

@@ -211,7 +211,7 @@ lock_networks(void)
 }
 
 static int
-push(const struct net *n)
+push(const struct net *n, int stored)
 {
 	struct pie80211_join_req req;
 	struct net copy = *n;
@@ -225,7 +225,7 @@ push(const struct net *n)
 	req.security = copy.kind == NET_OPEN ? PIE80211_SEC_OPEN : PIE80211_SEC_WPA2_PSK;
 	if (copy.kind == NET_PSK)
 		memcpy(req.psk, copy.secret, PIE80211_PSK_LEN);
-	rc = drv(PIE80211_CMD_JOIN_ADD, &req, sizeof(req), 1);
+	rc = stored ? wifi_give_stored(&req, drv) : drv(PIE80211_CMD_JOIN_ADD, &req, sizeof(req), 1);
 	net_wipe(&req, sizeof(req));
 	net_wipe(&copy, sizeof(copy));
 	return rc;
@@ -278,7 +278,7 @@ cmd_join(const char *ssid, int open)
 	count = load_networks(nets);
 	put(nets, &count, &n);
 	save_networks(nets, count);
-	if (push(&n) != 0)
+	if (push(&n, 0) != 0)
 		warn("%s", wname());
 	close(lock);
 	net_wipe(nets, sizeof(nets));
@@ -404,6 +404,7 @@ cmd_status(void)
 		[PIE80211_PROBLEM_DRIVER] = "the WiFi driver failed",
 		[PIE80211_PROBLEM_CHANNEL] = "the country and factory plan do not allow transmitting on this channel",
 		[PIE80211_PROBLEM_ASSOCIATION] = "the network sent invalid association values",
+		[PIE80211_PROBLEM_HANDSHAKE_KNOWN] = "the network ended the WPA2 handshake, but this passphrase has worked before",
 	};
 	static const char *const reasons[] = {
 		[PIE80211_RECOVERY_BEACONS] = "no beacons",
@@ -579,11 +580,11 @@ load_networks_into(struct load *r)
 	}
 	if (net_read(NETWORKS, nets, NET_MAX, &count, &r->badline) != 0) {
 		r->file_error = r->badline != 0 ? EINVAL : errno;
-	} else if (drv(PIE80211_CMD_JOIN_FLUSH, NULL, 0, 1) != 0) {
+	} else if (wifi_drop_others(nets, count, drv) != 0) {
 		r->if_error = errno;
 	} else {
 		for (i = 0; i < count; i++) {
-			if (push(&nets[i]) == 0) {
+			if (push(&nets[i], 1) == 0) {
 				r->loaded++;
 			} else {
 				r->refused++;

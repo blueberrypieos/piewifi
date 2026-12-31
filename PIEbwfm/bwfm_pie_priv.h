@@ -58,6 +58,7 @@ struct bwfm_pie {
 	int has_mac;
 	char country[2];
 	int has_country;
+	int country_sure;	/* the firmware has it: the last command did not fail */
 	uint64_t link_when;
 	int link_error;
 	int8_t link_rssi;

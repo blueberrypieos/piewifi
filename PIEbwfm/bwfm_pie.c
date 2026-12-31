@@ -690,6 +690,7 @@ bwfm_pie_set_country(void *softc, const char code[2])
 	struct bwfm_pie_country c;
 	size_t i;
 
+	p->country_sure = 0;
 	for (i = 0; i < nitems(revs); i++) {
 		memset(&c, 0, sizeof(c));
 		memcpy(c.abbrev, code, 2);
@@ -698,7 +699,7 @@ bwfm_pie_set_country(void *softc, const char code[2])
 		if (bwfm_fwvar_var_set_data(sc, "country", &c, sizeof(c)) != 0)
 			continue;
 		memcpy(p->country, code, sizeof(p->country));
-		p->has_country = 1;
+		p->has_country = p->country_sure = 1;
 		memset(&c, 0, sizeof(c));
 		if (bwfm_fwvar_var_get_data(sc, "country", &c, sizeof(c)) == 0)
 			printf("%s: country %.2s, revision %d\n", sc->sc_dev.dv_xname, c.ccode,
@@ -706,6 +707,17 @@ bwfm_pie_set_country(void *softc, const char code[2])
 		return 0;
 	}
 	return EIO;
+}
+
+/* The firmware may end the link for a country, also for the same one. */
+static int
+bwfm_pie_new_country(void *softc, const char code[2])
+{
+	struct bwfm_pie *p = ((struct bwfm_softc *)softc)->sc_pie;
+
+	if (p->country_sure && memcmp(p->country, code, sizeof(p->country)) == 0)
+		return 0;
+	return bwfm_pie_set_country(softc, code);
 }
 
 struct bwfm_pie_scb {
@@ -788,7 +800,7 @@ bwfm_pie_link_info(void *softc, int8_t *rssi, uint32_t *rate_kbps)
 const struct pie80211_fullmac_ops bwfm_pie_fmops = {
 	.init = bwfm_pie_init,
 	.stop = bwfm_pie_stop,
-	.set_country = bwfm_pie_set_country,
+	.set_country = bwfm_pie_new_country,
 	.link_info = bwfm_pie_link_info,
 };
 

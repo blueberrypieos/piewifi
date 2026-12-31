@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <pie80211/ioctl.h>
+#include "netfile.h"
 
 struct retry {
 	uint64_t join_by;
@@ -29,6 +30,10 @@ int wifi_country_refused(int);
 /* usage: 0 and the text for the address file, if the driver made up its address. */
 int wifi_made_address(const char *, char [19],
     int (*)(const char *, unsigned long, void *, size_t, int));
+/* usage: takes the networks that are not among these from the kernel. */
+int wifi_drop_others(const struct net *, size_t, int (*)(unsigned long, void *, size_t, int));
+/* usage: gives the kernel a stored network. A kernel without that request gets it as a new one. */
+int wifi_give_stored(struct pie80211_join_req *, int (*)(unsigned long, void *, size_t, int));
 int wifi_status(struct pie80211_status *,struct pie80211_recovery_status *,
     int (*)(unsigned long,void *,size_t,int));
 

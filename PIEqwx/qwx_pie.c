@@ -25,6 +25,7 @@
 #define QWX_PIE_TXPOWER_DBM	10
 #define QWX_PIE_FWDIR		"/usr/share/firmware/ath11k/QCA6390/hw2.0/"
 #define QWX_PIE_PORT_SEC	10
+#define QWX_PIE_SILENT_LINES	10
 #define QWX_PIE_SLAB		(256 * 1024)
 #define QWX_PIE_BOUNCE_MIN	2048
 /* Covers the descriptor the chip writes in front of a received frame. */
@@ -80,6 +81,7 @@ struct qwx_pie {
 	void (*mount_fn)(struct device *);
 	int (*newstate)(struct ieee80211com *, enum ieee80211_state, int);
 	struct timeout port_to;
+	u_int silent;		/* no answers since the start or the last join */
 };
 
 static const struct {
@@ -104,6 +106,7 @@ int qwx_pie_bring_up(struct ifnet *ifp);
 void qwx_stop(struct ifnet *ifp);
 void qwx_watchdog(struct ifnet *ifp);
 void qwx_free_firmware(struct qwx_softc *sc);
+void ieee80211_try_another_bss(struct ieee80211com *ic);
 
 const uint8_t qwx_pie_etheranyaddr[ETHER_ADDR_LEN];
 struct taskq qwx_pie_systq = { NULL, &qwx_pie_systq.tq_first, 0 };
@@ -921,6 +924,41 @@ qwx_pie_recovery(struct ifnet *ifp, uint32_t reason, int rejoin)
 		pie80211_drv_recovery(ifp->if_pie_arg, reason, rejoin);
 }
 
+/*
+ * qwx forgets all access points before it scans, so that net80211 would choose
+ * the silent one again. Take the next one of the last scan, if there is one.
+ */
+static int
+qwx_pie_next_ap(struct qwx_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint8_t last[IEEE80211_ADDR_LEN];
+
+	do {
+		IEEE80211_ADDR_COPY(last, ic->ic_bss->ni_macaddr);
+		ieee80211_try_another_bss(ic);
+		if (IEEE80211_ADDR_EQ(last, ic->ic_bss->ni_macaddr))
+			return 0;
+		/* The family has refused it if no change of state has begun. */
+	} while (sc->task_refs.r_refs == 1);
+	/* From an association, net80211 would send nothing. */
+	sc->ns_arg = IEEE80211_FC0_SUBTYPE_AUTH;
+	return 1;
+}
+
+/* The first ten: an access point may stay silent for hours. */
+static void
+qwx_pie_log_silent(struct ieee80211com *ic)
+{
+	if (qwx_pie_one->silent >= QWX_PIE_SILENT_LINES)
+		return;
+	qwx_pie_one->silent++;
+	printf("%s: the access point on channel %u, %d dBm, does not answer the %s\n",
+	    ic->ic_if.if_xname, ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan),
+	    (int8_t)ic->ic_bss->ni_rssi,
+	    ic->ic_state == IEEE80211_S_AUTH ? "authentication" : "association");
+}
+
 /* An access point that is not heard has not answered the probe request either. */
 static void
 qwx_pie_watchdog(struct ifnet *ifp)
@@ -933,6 +971,18 @@ qwx_pie_watchdog(struct ifnet *ifp)
 		ic->ic_mgt_timer = 0;
 		qwx_pie_recovery(ifp, PIE80211_RECOVERY_BEACONS, 1);
 	}
+	/* A change of state is under way: it sets the timer anew, or ends it. */
+	if ((ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) &&
+	    sc->ns_nstate != ic->ic_state && ic->ic_mgt_timer == 1)
+		ic->ic_mgt_timer = 2;
+	/* One reference: no change of state is under way. */
+	if ((ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) &&
+	    sc->ns_nstate == ic->ic_state && ic->ic_mgt_timer == 1 &&
+	    sc->task_refs.r_refs == 1) {
+		qwx_pie_log_silent(ic);
+		if (qwx_pie_next_ap(sc))
+			ic->ic_mgt_timer = 0;
+	}
 	qwx_watchdog(ifp);
 }
 
@@ -942,6 +992,8 @@ qwx_pie_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	struct qwx_pie *p = qwx_pie_one;
 	int error = p->newstate(ic, nstate, arg);
 
+	if (ic->ic_state == IEEE80211_S_RUN)
+		p->silent = 0;
 	if (ic->ic_state == IEEE80211_S_RUN && ISSET(ic->ic_flags, IEEE80211_F_RSNON))
 		timeout_add_sec(&p->port_to, QWX_PIE_PORT_SEC);
 	else
@@ -988,6 +1040,7 @@ qwx_pie_init(void *softc)
 	rw_enter_write(&sc->ioctl_rwl);
 	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
 		qwx_free_firmware(sc);
+		qwx_pie_one->silent = 0;
 		(void)qwx_pie_bring_up(ifp);
 	}
 	rw_exit(&sc->ioctl_rwl);

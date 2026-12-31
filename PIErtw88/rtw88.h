@@ -113,6 +113,7 @@ struct rtw88_rx_packet {
 	uint32_t timestamp;
 	bool c2h;
 	bool decrypted;
+	bool icv_error;
 };
 
 struct rtw88_tx_packet {

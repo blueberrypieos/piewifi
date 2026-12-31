@@ -106,6 +106,45 @@ wifi_made_address(const char *name, char text[19],
 }
 
 int
+wifi_drop_others(const struct net *nets, size_t count,
+    int (*call)(unsigned long, void *, size_t, int))
+{
+	struct pie80211_join_list list;
+	struct pie80211_join_req req;
+	const struct pie80211_ssid *ssid;
+	unsigned int i;
+	size_t n;
+
+	memset(&list, 0, sizeof(list));
+	if (call(PIE80211_CMD_JOIN_LIST, &list, sizeof(list), 0) != 0)
+		return -1;
+	for (i = 0; i < list.count && i < PIE80211_JOIN_MAX; i++) {
+		ssid = &list.entries[i].ssid;
+		for (n = 0; n < count; n++) {
+			if (nets[n].ssid_len == ssid->len && memcmp(nets[n].ssid, ssid->bytes, ssid->len) == 0)
+				break;
+		}
+		if (n < count)
+			continue;
+		memset(&req, 0, sizeof(req));
+		req.ssid = *ssid;
+		if (call(PIE80211_CMD_JOIN_DEL, &req, sizeof(req), 1) != 0 && errno != ESRCH)
+			return -1;
+	}
+	return 0;
+}
+
+int
+wifi_give_stored(struct pie80211_join_req *req, int (*call)(unsigned long, void *, size_t, int))
+{
+	if (call(PIE80211_CMD_JOIN_STORED, req, sizeof(*req), 1) == 0)
+		return 0;
+	if (errno != EOPNOTSUPP && errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)
+		return -1;
+	return call(PIE80211_CMD_JOIN_ADD, req, sizeof(*req), 1);
+}
+
+int
 wifi_status(struct pie80211_status *status,struct pie80211_recovery_status *recovery,
     int (*call)(unsigned long,void *,size_t,int))
 {

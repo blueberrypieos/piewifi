@@ -50,6 +50,8 @@ struct pie80211_drv {
 	uint32_t d_problem;
 	uint8_t d_problem_ssid[IEEE80211_NWID_LEN];
 	uint8_t d_problem_len;
+	int d_good;	/* a link came up with d_good_psk */
+	uint8_t d_good_psk[IEEE80211_PMK_LEN];
 	uint32_t d_tx_cookie;
 	int d_tx_full;
 	uint8_t d_tx_rate;
@@ -88,6 +90,7 @@ struct pie80211_drv {
 };
 
 void ieee80211_setbasicrates(struct ieee80211com *);
+void pie80211_ioctl_settle(struct ieee80211com *);
 
 static void drv_if_input(struct ifnet *, struct mbuf_list *);
 static void drv_if_link(struct ifnet *);
@@ -131,6 +134,7 @@ drv_problem(struct pie80211_drv *d, uint32_t problem, const struct ieee80211_nod
 		[PIE80211_PROBLEM_DRIVER] = "the WiFi driver failed",
 		[PIE80211_PROBLEM_CHANNEL] = "the country and factory plan do not allow transmitting on this channel",
 		[PIE80211_PROBLEM_ASSOCIATION] = "the network sent invalid association values",
+		[PIE80211_PROBLEM_HANDSHAKE_KNOWN] = "the network ended the WPA2 handshake, but this passphrase has worked before",
 	};
 	int same;
 
@@ -288,8 +292,9 @@ drv_drop_hwkey(struct pie80211_drv *d)
 /*
  * A WPA2 association that ends before its port opens, with no other
  * problem seen: most often a wrong passphrase, as the access point drops
- * the station when the handshake's MIC does not check. A rejoin that a
- * change of the stored networks asked for is not the network's doing.
+ * the station when the handshake's MIC does not check. The key of the last
+ * link that came up is not likely wrong. A rejoin that a change of the stored
+ * networks asked for is not the network's doing.
  */
 static void
 drv_check_handshake(struct pie80211_drv *d, struct ieee80211com *ic, enum ieee80211_state nstate)
@@ -299,8 +304,11 @@ drv_check_handshake(struct pie80211_drv *d, struct ieee80211com *ic, enum ieee80
 	if (!d->d_rejoining && ic->ic_state == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN &&
 	    nstate != IEEE80211_S_INIT && ISSET(ic->ic_flags, IEEE80211_F_RSNON) && ni != NULL &&
 	    !ni->ni_port_valid && (d->d_problem == PIE80211_PROBLEM_NONE ||
+	    d->d_problem == PIE80211_PROBLEM_HANDSHAKE_KNOWN ||
 	    (d->d_problem == PIE80211_PROBLEM_HANDSHAKE_TIMEOUT && d->d_port_deadline != 0)))
-		drv_problem(d, PIE80211_PROBLEM_HANDSHAKE, ni);
+		drv_problem(d, d->d_good && ISSET(ic->ic_flags, IEEE80211_F_PSK) &&
+		    memcmp(d->d_good_psk, ic->ic_psk, sizeof(d->d_good_psk)) == 0 ?
+		    PIE80211_PROBLEM_HANDSHAKE_KNOWN : PIE80211_PROBLEM_HANDSHAKE, ni);
 }
 
 static int
@@ -573,6 +581,29 @@ drv_refuse_task(void *arg)
 
 static void drv_record_recovery(struct pie80211_drv *, uint32_t, int);
 
+/* The key that has worked is forgotten with the last stored network that has it. */
+static void
+drv_check_good(struct pie80211_drv *d)
+{
+	struct ieee80211_ess *ess;
+
+	TAILQ_FOREACH(ess, &d->d_icp->ic_ess, ess_next) {
+		if (ISSET(ess->flags, IEEE80211_F_PSK) &&
+		    memcmp(ess->psk, d->d_good_psk, sizeof(ess->psk)) == 0)
+			return;
+	}
+	d->d_good = 0;
+	explicit_bzero(d->d_good_psk, sizeof(d->d_good_psk));
+}
+
+/* A network that is not chosen any more is forgotten once the driver has left it. */
+static void
+drv_settle(struct pie80211_drv *d)
+{
+	if (d->d_icp->ic_state <= IEEE80211_S_SCAN && d->d_nstate <= IEEE80211_S_SCAN)
+		pie80211_ioctl_settle(d->d_icp);
+}
+
 static void
 drv_watchdog(void *arg)
 {
@@ -583,6 +614,7 @@ drv_watchdog(void *arg)
 
 	if (!ISSET(ifp->if_flags, IFF_RUNNING))
 		return;
+	drv_settle(d);
 	if (ifp->if_timer > 0 && --ifp->if_timer == 0) {
 		if (ic->ic_state == IEEE80211_S_RUN && ic->ic_mgt_timer == 1)
 			drv_record_recovery(d, PIE80211_RECOVERY_BEACONS, 1);
@@ -974,6 +1006,11 @@ drv_if_input(struct ifnet *ifp, struct mbuf_list *ml)
 	struct pie80211_drv *d = ifp->if_pie_arg;
 	struct mbuf *m;
 
+	/* net80211 takes data in each state. */
+	if (ifp->if_link_state != LINK_STATE_UP) {
+		pie80211_ml_purge(ml);
+		return;
+	}
 	while ((m = pie80211_ml_dequeue(ml)) != NULL) {
 		ifp->if_ipackets++;
 		if (d->d_host.input != NULL)
@@ -987,8 +1024,14 @@ static void
 drv_if_link(struct ifnet *ifp)
 {
 	struct pie80211_drv *d = ifp->if_pie_arg;
+	struct ieee80211com *ic = d->d_icp;
 
 	if (ifp->if_link_state == LINK_STATE_UP) {
+		if (ic->ic_des_esslen != 0 && ISSET(ic->ic_flags, IEEE80211_F_RSNON) &&
+		    ISSET(ic->ic_flags, IEEE80211_F_PSK)) {
+			memcpy(d->d_good_psk, ic->ic_psk, sizeof(d->d_good_psk));
+			d->d_good = 1;
+		}
 		d->d_port_deadline = 0;
 		drv_problem(d, PIE80211_PROBLEM_NONE, NULL);
 	}
@@ -1068,7 +1111,9 @@ drv_rejoin_task(void *arg)
 	struct pie80211_drv *d = arg;
 	struct ieee80211com *ic = d->d_icp;
 
-	if (ISSET(ic->ic_if.if_flags, IFF_RUNNING) && ic->ic_state != IEEE80211_S_SCAN) {
+	/* A join may be under way before the state shows it. */
+	if (ISSET(ic->ic_if.if_flags, IFF_RUNNING) &&
+	    (ic->ic_state != IEEE80211_S_SCAN || d->d_nstate > IEEE80211_S_SCAN)) {
 		d->d_rejoining = 1;
 		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
 		d->d_rejoining = 0;
@@ -1128,9 +1173,10 @@ drv_fm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct pie80211_drv *d = ic->ic_if.if_pie_arg;
 
-	if (nstate == IEEE80211_S_AUTH && ic->ic_state == IEEE80211_S_SCAN && drv_refuse_bss(d))
+	if (nstate == IEEE80211_S_AUTH && ic->ic_state != IEEE80211_S_RUN && drv_refuse_bss(d))
 		return 0;
 	drv_check_handshake(d, ic, nstate);
+	d->d_nstate = nstate;
 	return d->d_newstate(ic, nstate, arg);
 }
 
@@ -1155,6 +1201,7 @@ drv_fm_watchdog(void *arg)
 
 	if (!ISSET(ifp->if_flags, IFF_UP))
 		return;
+	drv_settle(d);
 	if (ifp->if_timer > 0 && --ifp->if_timer == 0 && ifp->if_watchdog != NULL)
 		ifp->if_watchdog(ifp);
 	timeout_add_sec(&d->d_fm_wd_to, 1);
@@ -1204,6 +1251,7 @@ drv_fm_detach(struct pie80211_drv *d)
 	d->d_icp->ic_set_key = d->d_set_key;
 	ifp->if_pie = NULL;
 	ifp->if_pie_arg = NULL;
+	explicit_bzero(d->d_good_psk, sizeof(d->d_good_psk));
 	free(d, M_DEVBUF, sizeof(*d));
 }
 
@@ -1419,6 +1467,7 @@ drv_detach_gated(void *arg)
 	task_del(systq, &d->d_rate_task);
 	ieee80211_ifdetach(ifp);
 	if_detach(ifp);
+	explicit_bzero(d->d_good_psk, sizeof(d->d_good_psk));
 	free(d, M_DEVBUF, sizeof(*d));
 }
 
@@ -1479,7 +1528,6 @@ drv_channels_gated(void *arg)
 	task_del(systq, &d->d_refuse_task);
 	task_del(systq, &d->d_key_task);
 	task_del(systq, &d->d_txst_task);
-	task_del(systq, &d->d_txwake_task);
 	task_del(systq, &d->d_rate_task);
 	pie80211_lock();
 	d->d_eapol_lost = 0;
@@ -1579,6 +1627,8 @@ pie80211_drv_down(struct pie80211_drv *d)
 	task_del(systq, &d->d_fault_task);
 	if (d->d_fmops != NULL) {
 		drv_fm_down(d);
+		d->d_nstate = IEEE80211_S_INIT;
+		drv_settle(d);
 		return;
 	}
 	if (ISSET(ifp->if_flags, IFF_UP) && running && ic->ic_state == IEEE80211_S_RUN &&
@@ -1602,6 +1652,8 @@ pie80211_drv_down(struct pie80211_drv *d)
 	drv_drop_hwkey(d);
 	if (running && ic->ic_state != IEEE80211_S_INIT)
 		(void)d->d_newstate(ic, IEEE80211_S_INIT, -1);
+	d->d_nstate = IEEE80211_S_INIT;
+	drv_settle(d);
 	pie80211_lock();
 	d->d_tx_rate = 0;
 	++d->d_attempt;
@@ -1635,6 +1687,7 @@ static const struct {
 	int root;
 } drv_cmds[] = {
 	{ PIE80211_CMD_JOIN_ADD, sizeof(struct pie80211_join_req), 1, 1 },
+	{ PIE80211_CMD_JOIN_STORED, sizeof(struct pie80211_join_req), 1, 1 },
 	{ PIE80211_CMD_JOIN_DEL, sizeof(struct pie80211_join_req), 1, 1 },
 	{ PIE80211_CMD_JOIN_FLUSH, 0, 1, 1 },
 	{ PIE80211_CMD_JOIN_LIST, sizeof(struct pie80211_join_list), 0, 1 },
@@ -1721,7 +1774,7 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 		task_del(systq, &d->d_rejoin_task);
 		return drv_up(d, d->d_reset_start);
 	}
-	if (d->d_scan_only && cmd == PIE80211_CMD_JOIN_ADD)
+	if (d->d_scan_only && (cmd == PIE80211_CMD_JOIN_ADD || cmd == PIE80211_CMD_JOIN_STORED))
 		return EOPNOTSUPP;
 	if (cmd == PIE80211_CMD_COUNTRY) {
 		if (len != sizeof(*c))
@@ -1733,8 +1786,14 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 		return d->d_ops->set_country(d->d_softc, c->code);
 	}
 	error = pie80211_ioctl((struct pie80211_com *)d->d_icp, cmd, data, len);
+	if (cmd == PIE80211_CMD_JOIN_ADD || cmd == PIE80211_CMD_JOIN_STORED ||
+	    cmd == PIE80211_CMD_JOIN_DEL || cmd == PIE80211_CMD_JOIN_FLUSH)
+		drv_check_good(d);
 	if (error == ENETRESET) {
-		task_add(systq, &d->d_rejoin_task);
+		if (ISSET(d->d_icp->ic_if.if_flags, IFF_RUNNING))
+			task_add(systq, &d->d_rejoin_task);
+		else
+			drv_settle(d);
 		error = 0;
 	}
 	if (error == 0 && cmd == PIE80211_CMD_STATUS) {

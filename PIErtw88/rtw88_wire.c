@@ -10,6 +10,7 @@
  * Modified 2026-12-06: Encode bounded A-MPDU aggregation with software sequence numbers for PIE.
  * Modified 2026-12-06: Deliver BlockAck Request frames to the PIE reorder buffer.
  * Modified 2026-12-07: Require a Block Ack window of at least four frames for aggregation.
+ * Modified 2026-12-31: Pass on that a frame has an ICV error.
  */
 #include <errno.h>
 #include <string.h>
@@ -254,7 +255,8 @@ rtw88_rx_parse(const uint8_t *buf, size_t len, uint16_t freq, uint8_t rfe,
 		packet.timestamp = rtw88_get32(buf + at + 20);
 		packet.rssi = (w0 & BIT(26)) != 0 ? rx_signal(buf + at + RTW88_RXDESC + shift, info, rfe) : -100;
 		packet.decrypted = (w0 & BIT(27)) == 0 && ((w0 >> 20) & 7) == 4;
-		if (packet.c2h || ((w0 & (BIT(14) | BIT(15))) == 0 && payload <= RTW88_MAX_FRAME &&
+		packet.icv_error = (w0 & BIT(15)) != 0;
+		if (packet.c2h || ((w0 & BIT(14)) == 0 && payload <= RTW88_MAX_FRAME &&
 		    (payload >= 24 || (payload >= 20 && packet.data[0] == 0x84)))) {
 			error = input(arg, &packet);
 			if (error != 0)
