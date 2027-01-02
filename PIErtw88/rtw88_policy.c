@@ -4,6 +4,7 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <string.h>
 #include "rtw88.h"
 
 int
@@ -92,4 +93,42 @@ rtw88_basic_rate(uint16_t freq, const uint8_t *rates, size_t count,
 		}
 	}
 	return EOPNOTSUPP;
+}
+
+/* Modes above 1 and channel 0 do not exist. */
+static bool
+announcement(uint8_t mode, uint8_t channel)
+{
+	return mode <= 1 && channel != 0;
+}
+
+/*
+ * Whether a frame of this access point announces a change of its channel: a
+ * beacon or a probe answer with element 37 or 60, an action frame of spectrum
+ * management with such an element, or the extended public action frame.
+ */
+bool
+rtw88_switch_announced(const uint8_t *frame, size_t len, const uint8_t bssid[6])
+{
+	size_t at = 24;
+	if (len < at || (frame[1] & 0x40) != 0 || memcmp(frame + 10, bssid, 6) != 0 ||
+	    memcmp(frame + 16, bssid, 6) != 0)
+		return false;
+	if ((frame[1] & 0x80) != 0)
+		at += 4;
+	if (frame[0] == 0x80 || frame[0] == 0x50)
+		at += 12;
+	else if (frame[0] == 0xd0 && len >= at + 6 && frame[at] == 4 && frame[at + 1] == 4)
+		return announcement(frame[at + 2], frame[at + 4]);
+	else if (frame[0] == 0xd0 && len >= at + 2 && frame[at] == 0 && frame[at + 1] == 4)
+		at += 2;
+	else
+		return false;
+	for (; at + 2 <= len && frame[at + 1] <= len - at - 2; at += 2U + frame[at + 1]) {
+		if (frame[at] == 37 && frame[at + 1] >= 3 && announcement(frame[at + 2], frame[at + 3]))
+			return true;
+		if (frame[at] == 60 && frame[at + 1] >= 4 && announcement(frame[at + 2], frame[at + 4]))
+			return true;
+	}
+	return false;
 }

@@ -22,6 +22,8 @@
 #include <sys/crypto/sha2.h>
 #include "rtw88_os.h"
 
+extern uint64_t mach_continuous_time(void);
+
 struct rtw88_os {
 	lck_grp_t *group;
 	lck_mtx_t *mutex;
@@ -126,6 +128,14 @@ rtw88_os_now(void)
 	uint64_t now, nanoseconds;
 	clock_get_uptime(&now);
 	absolutetime_to_nanoseconds(now, &nanoseconds);
+	return nanoseconds;
+}
+
+uint64_t
+rtw88_os_continuous(void)
+{
+	uint64_t nanoseconds;
+	absolutetime_to_nanoseconds(mach_continuous_time(), &nanoseconds);
 	return nanoseconds;
 }
 

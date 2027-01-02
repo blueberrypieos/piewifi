@@ -56,6 +56,8 @@ struct pie80211_drv;
 #define PIE80211_DRV_CHAN_2GHZ		0x0001
 #define PIE80211_DRV_CHAN_5GHZ		0x0002
 #define PIE80211_DRV_CHAN_PASSIVE	0x0004
+/* usage: a silent access point is not asked there. */
+#define PIE80211_DRV_CHAN_LISTEN	0x0008
 
 #define PIE80211_DRV_CAP_SHORT_PREAMBLE	0x0001
 #define PIE80211_DRV_CAP_SHORT_SLOT	0x0002

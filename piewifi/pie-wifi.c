@@ -340,7 +340,7 @@ cmd_scan(void)
 	uint32_t i;
 
 	if (drv(PIE80211_CMD_SCAN, NULL, 0, 1) == 0)
-		sleep(6);
+		wifi_wait_scan(drv, sleep);
 	else if (errno == EISCONN)
 		warnx("%s is joined to a network and does not scan; the networks it saw before:",
 		    wname());
@@ -413,6 +413,7 @@ cmd_status(void)
 		[PIE80211_RECOVERY_FIRMWARE] = "the firmware stopped",
 		[PIE80211_RECOVERY_DRIVER] = "a driver error",
 		[PIE80211_RECOVERY_TRANSMIT] = "the access point does not hear the station",
+		[PIE80211_RECOVERY_SWITCH] = "the access point changed its channel",
 	};
 	struct pie80211_status st;
 	struct pie80211_recovery_status recovery;

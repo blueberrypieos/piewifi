@@ -10,6 +10,7 @@
 #include <pie/sdio.h>
 #include <pie80211/driver.h>
 #include <pie80211/family.h>
+#include <pie80211/ioctl.h>
 #include "regulatory/rtw88_regulatory.h"
 #include "rtw88.h"
 #include "rtw88_os.h"
@@ -40,6 +41,7 @@
 #define TX_STALL_NS UINT64_C(2000000000)
 #define TX_DRAIN_NS (2 * TX_STALL_NS)
 #define BEACON_WAIT_NS UINT64_C(8000000000)
+#define LISTEN_WAIT_NS UINT64_C(1000000000)
 #define RETRY_STEPS 13
 
 struct rtw88_queued {
@@ -50,6 +52,12 @@ struct rtw88_queued {
 struct rtw88_report {
 	uint32_t cookie;
 	uint64_t deadline;
+};
+/* Whether frames are sent. Only open_transmit() opens the chip's queues, and only when this is open. */
+enum sending {
+	SEND_CLOSED,	/* the access point announced another channel: not before the next authentication */
+	SEND_LISTEN,	/* not before the access point is heard */
+	SEND_OPEN
 };
 struct rtw88_pie {
 	struct rtw88_hw hw;
@@ -73,8 +81,10 @@ struct rtw88_pie {
 	unsigned int retry_step;
 	uint64_t last_failure;
 	uint64_t retry_at;
-	uint64_t tx_drain_deadline;
+	uint64_t tx_drain_deadline;	/* by open_clock(), as tx_since */
 	uint64_t tx_since[5];
+	uint64_t clocked;
+	uint64_t waited;	/* the time in which sending waited for the access point */
 	uint32_t tx_idle[3];
 	uint32_t tx_last[3];
 	unsigned int host_generation;
@@ -94,8 +104,17 @@ struct rtw88_pie {
 	bool reset_on_start;
 	bool tx_draining;
 	bool media_connected;
+	bool joined;	/* peer is the access point */
 	uint8_t peer[6];
+	int8_t signal;
 	uint64_t heard;
+	uint64_t heard_at;	/* the same, by the clock that goes on in a sleep */
+	enum sending send;
+	bool listen;	/* the channel is one to listen on before sending */
+	bool answered;	/* the access point was heard */
+	bool calibrate;	/* once the access point is heard */
+	bool switching;	/* the access point announces another channel */
+	bool discard;	/* the next reset only empties the chip's queues */
 	bool leave_ready;
 	bool leave_waiting;
 	bool leave_done;
@@ -200,6 +219,52 @@ reset(void *arg)
 	rtw88_os_kick(pie->os);
 }
 
+static void
+pause_transmit(struct rtw88_pie *pie)
+{
+	rtw88_write8(&pie->hw, 0x0522, 0xff);
+	pie->hw.tx_paused = true;
+}
+
+static bool
+heard_lately(const struct rtw88_pie *pie)
+{
+	return rtw88_os_continuous() - pie->heard_at < LISTEN_WAIT_NS;
+}
+
+/* A clock that stands still while sending waits for the access point. */
+static uint64_t
+open_clock(struct rtw88_pie *pie)
+{
+	uint64_t now = rtw88_os_now();
+	if (pie->send == SEND_LISTEN)
+		pie->waited += now - pie->clocked;
+	pie->clocked = now;
+	return now - pie->waited;
+}
+
+static void
+wait_transmit(struct rtw88_pie *pie)
+{
+	(void)open_clock(pie);
+	pie->answered = false;
+	pie->send = SEND_LISTEN;
+	pause_transmit(pie);
+}
+
+static void
+open_transmit(struct rtw88_pie *pie)
+{
+	if (pie->send != SEND_OPEN || pie->switching)
+		return;
+	if (pie->listen && !heard_lately(pie)) {
+		wait_transmit(pie);
+		return;
+	}
+	rtw88_write8(&pie->hw, 0x0522, 0);
+	pie->hw.tx_paused = false;
+}
+
 static int
 initialize(struct rtw88_pie *pie)
 {
@@ -215,7 +280,12 @@ initialize(struct rtw88_pie *pie)
 	pie->hw.tx_free_valid = false;
 	memset(pie->tx_since, 0, sizeof(pie->tx_since));
 	pie->tx_drain_deadline = 0;
+	pie->waited = 0;
+	pie->clocked = rtw88_os_now();
 	pie->media_connected = false;
+	pie->send = SEND_OPEN;
+	pie->joined = pie->switching = pie->discard = false;
+	pie->listen = pie->answered = pie->calibrate = false;
 	pie->rate_mask = 0;
 	rtw88_os_lock(pie->os);
 	pie->tx_draining = false;
@@ -273,8 +343,7 @@ initialize(struct rtw88_pie *pie)
 		error = rtw88_tx_free(&pie->hw, pie->tx_idle);
 	memcpy(pie->tx_last, pie->tx_idle, sizeof(pie->tx_last));
 	memset(pie->hw.tx_used, 0, sizeof(pie->hw.tx_used));
-	rtw88_write8(&pie->hw, 0x0522, 0xff);
-	pie->hw.tx_paused = true;
+	pause_transmit(pie);
 	return error != 0 ? error : pie->hw.error;
 }
 
@@ -472,8 +541,8 @@ static int
 policy_channels(struct rtw88_pie *pie, const char country[2],
     struct pie_rtw_reg_channel channels[PIE80211_DRV_MAXCHAN], size_t *count)
 {
+	struct pie_rtw_reg_channel board;
 	size_t at, kept = 0;
-	int16_t board_limit;
 	int error = pie_rtw_reg_lookup(country, channels, PIE80211_DRV_MAXCHAN, count);
 	if (error != 0)
 		return error;
@@ -487,14 +556,15 @@ policy_channels(struct rtw88_pie *pie, const char country[2],
 	kept = 0;
 	if (pie->hardware_country[0] != 0) {
 		for (at = 0; at < *count; at++) {
-			error = pie_rtw_reg_limit(pie->hardware_country, channels[at].freq, &board_limit);
+			error = pie_rtw_reg_find(pie->hardware_country, channels[at].freq, &board);
 			if (error == EINVAL)
 				return EOPNOTSUPP;
 			if (error != 0)
 				continue;
 			channels[kept] = channels[at];
-			if (channels[kept].max_eirp_mbm > board_limit)
-				channels[kept].max_eirp_mbm = board_limit;
+			if (channels[kept].max_eirp_mbm > board.max_eirp_mbm)
+				channels[kept].max_eirp_mbm = board.max_eirp_mbm;
+			channels[kept].listen |= board.listen;
 			kept++;
 		}
 		*count = kept;
@@ -503,16 +573,25 @@ policy_channels(struct rtw88_pie *pie, const char country[2],
 }
 
 static int
-policy_limit(struct rtw88_pie *pie, uint16_t freq, int16_t *limit)
+policy_channel(struct rtw88_pie *pie, uint16_t freq, struct pie_rtw_reg_channel *channel)
 {
-	int16_t board_limit;
-	int error = pie_rtw_reg_limit(pie->country, freq, limit);
+	struct pie_rtw_reg_channel board;
+	int error = pie_rtw_reg_find(pie->country, freq, channel);
 	if (error == 0 && pie->hardware_country[0] != 0) {
-		error = pie_rtw_reg_limit(pie->hardware_country, freq, &board_limit);
-		if (error == 0 && *limit > board_limit)
-			*limit = board_limit;
+		error = pie_rtw_reg_find(pie->hardware_country, freq, &board);
+		if (error == 0 && channel->max_eirp_mbm > board.max_eirp_mbm)
+			channel->max_eirp_mbm = board.max_eirp_mbm;
+		if (error == 0)
+			channel->listen |= board.listen;
 	}
 	return error;
+}
+
+static uint16_t
+channel_flags(const struct pie_rtw_reg_channel *channel)
+{
+	return (uint16_t)((channel->freq < 3000 ? PIE80211_DRV_CHAN_2GHZ : PIE80211_DRV_CHAN_5GHZ) |
+	    (channel->listen != 0 ? PIE80211_DRV_CHAN_PASSIVE | PIE80211_DRV_CHAN_LISTEN : 0));
 }
 
 static int
@@ -577,6 +656,24 @@ purge_transmit(struct rtw88_pie *pie)
 	}
 }
 
+/* Notes a frame of the access point. */
+static bool
+note_peer(struct rtw88_pie *pie, const struct rtw88_rx_packet *packet)
+{
+	if (!pie->joined || packet->len < 16 || memcmp(packet->data + 10, pie->peer, 6) != 0)
+		return false;
+	pie->heard = rtw88_os_now();
+	pie->heard_at = rtw88_os_continuous();
+	if (packet->rssi != 0)
+		pie->signal = packet->rssi;
+	if (rtw88_switch_announced(packet->data, packet->len, pie->peer))
+		pie->switching = true;
+	else if (pie->media_connected ||
+	    (packet->len >= 36 && (packet->data[0] == 0x80 || packet->data[0] == 0x50)))
+		pie->answered = true;
+	return true;
+}
+
 static int
 receive(void *arg, const struct rtw88_rx_packet *packet)
 {
@@ -584,7 +681,7 @@ receive(void *arg, const struct rtw88_rx_packet *packet)
 	struct pie80211_drv_rx rx;
 	struct pie80211_mbuf *m;
 	uint8_t sequence, mac_id, rate;
-	bool acked, short_gi;
+	bool acked, short_gi, peer;
 	if (packet->c2h) {
 		if (rtw88_tx_report(packet->data, packet->len, &sequence, &acked) == 0) {
 			unsigned int slot = sequence >> 2;
@@ -619,14 +716,14 @@ receive(void *arg, const struct rtw88_rx_packet *packet)
 	}
 	if (!pie->up || (packet->decrypted && !pie->hw.key_valid))
 		return 0;
-	if (packet->len >= 16 && memcmp(packet->data + 10, pie->peer, 6) == 0)
-		pie->heard = rtw88_os_now();
+	peer = note_peer(pie, packet);
 	m = pie80211_m_frombuf(packet->data, packet->len, 0);
 	if (m == NULL)
 		return 0;
 	memset(&rx, 0, sizeof(rx));
 	rx.freq = packet->freq;
-	rx.rssi = packet->rssi;
+	/* The chip measures the signal once for all frames that come together. */
+	rx.rssi = packet->rssi != 0 ? packet->rssi : peer ? pie->signal : -100;
 	rx.tstamp = packet->timestamp;
 	if (packet->decrypted) {
 		rx.flags = PIE80211_DRV_RX_DECRYPTED | PIE80211_DRV_RX_KEY_GENERATION;
@@ -639,7 +736,19 @@ receive(void *arg, const struct rtw88_rx_packet *packet)
 static int
 receive_leave(void *arg, const struct rtw88_rx_packet *packet)
 {
-	return packet->c2h ? receive(arg, packet) : 0;
+	if (packet->c2h)
+		return receive(arg, packet);
+	if (!packet->icv_error)
+		(void)note_peer(arg, packet);
+	return 0;
+}
+
+static void
+close_transmit(struct rtw88_pie *pie)
+{
+	pie->switching = pie->answered = pie->joined = false;
+	pie->send = SEND_CLOSED;
+	pause_transmit(pie);
 }
 
 static int
@@ -661,16 +770,22 @@ finish_leave(struct rtw88_pie *pie)
 	if (!ready || !pie->up || !pie->hw.firmware_ready || pie->hw.error != 0 ||
 	    generation != pie->generation || pie_sdio_generation(pie->function) != generation)
 		return 0;
+	error = rtw88_rx_drain(&pie->hw, receive, pie);
+	if (error != 0)
+		return error;
+	if (pie->switching)
+		close_transmit(pie);
+	if (pie->send != SEND_OPEN)
+		return 0;
+	error = ETIMEDOUT;
 	deadline = rtw88_os_now() + LEAVE_TIMEOUT_NS;
 	tx.qsel = 18;
 	tx.rate = pie->basic_rate;
 	tx.report = true;
 	tx.report_id = LEAVE_REPORT_ID;
 	pie->leave_done = pie->leave_acked = false;
-	if (pie->hw.tx_paused) {
-		rtw88_write8(&pie->hw, 0x0522, 0);
-		pie->hw.tx_paused = false;
-	}
+	if (pie->hw.tx_paused)
+		open_transmit(pie);
 	if (pie->hw.error != 0)
 		return pie->hw.error;
 	for (poll = 0; poll < LEAVE_POLLS && rtw88_os_now() < deadline; poll++) {
@@ -678,6 +793,22 @@ finish_leave(struct rtw88_pie *pie)
 			error = ENXIO;
 			break;
 		}
+		error = rtw88_rx_drain(&pie->hw, receive_leave, pie);
+		if (error != 0)
+			break;
+		if (pie->switching) {
+			pie->leave_waiting = false;
+			close_transmit(pie);
+			return 0;
+		}
+		if (sent && pie->leave_done) {
+			pie->leave_waiting = false;
+			if (!pie->leave_acked)
+				rtw88_os_failure("leave no ack", 0, EHOSTUNREACH);
+			return 0;
+		}
+		if (!sent && (pie->send != SEND_OPEN || (pie->listen && !heard_lately(pie))))
+			return 0;
 		if (!sent) {
 			error = rtw88_tx_descriptor(pie->hw.scratch, sizeof(pie->hw.scratch), frame, sizeof(frame), &tx);
 			if (error != 0)
@@ -690,17 +821,6 @@ finish_leave(struct rtw88_pie *pie)
 			sent = error == 0;
 			if (!sent)
 				pie->leave_waiting = false;
-		}
-		if (sent) {
-			error = rtw88_rx_drain(&pie->hw, receive_leave, pie);
-			if (error != 0)
-				break;
-			if (pie->leave_done) {
-				pie->leave_waiting = false;
-				if (!pie->leave_acked)
-					rtw88_os_failure("leave no ack", 0, EHOSTUNREACH);
-				return 0;
-			}
 		}
 		error = ETIMEDOUT;
 		now = rtw88_os_now();
@@ -722,7 +842,7 @@ send_queued(struct rtw88_pie *pie)
 	int error;
 	for (processed = 0; processed < 8; processed++) {
 		rtw88_os_lock(pie->os);
-		if (pie->tx_count == 0 || pie->pending != 0 || pie->paused || !pie->desired_up) {
+		if (pie->tx_count == 0 || pie->pending != 0 || pie->paused || pie->send != SEND_OPEN || !pie->desired_up) {
 			rtw88_os_unlock(pie->os);
 			return 0;
 		}
@@ -756,7 +876,7 @@ send_queued(struct rtw88_pie *pie)
 		tx.no_ack = (queued.tx.flags & PIE80211_DRV_TX_NO_ACK) != 0;
 		tx.ampdu = tx.rate_adapt && !tx.no_ack && pie->frame[0] == 0x88 &&
 		    (pie->frame[4] & 1) == 0 && (queued.tx.flags & PIE80211_DRV_TX_AMPDU) != 0 &&
-		    queued.tx.ba_window >= 4;
+		    queued.tx.ba_window >= 4 && pie->rate_mask >= RTW88_BIT(RTW88_RATE_MCS0);
 		if (tx.ampdu) {
 			tx.ampdu_params = queued.tx.ampdu_params;
 			tx.ampdu_window = queued.tx.ba_window;
@@ -799,6 +919,46 @@ send_queued(struct rtw88_pie *pie)
 	return 0;
 }
 
+/*
+ * An access point that announces another channel is left at once and without
+ * a further frame, also if it lets the station send until the change.
+ */
+static void
+leave_channel(struct rtw88_pie *pie)
+{
+	close_transmit(pie);
+	pie80211_drv_recovery(pie->driver, PIE80211_RECOVERY_SWITCH, 1);
+}
+
+/*
+ * On a channel to listen on, the first frame of a join waits for a beacon or a
+ * probe answer of the access point. When the access point is not heard for a
+ * second, sending waits until it is heard again.
+ */
+static int
+listen_first(struct rtw88_pie *pie)
+{
+	int error = 0;
+	if (pie->send == SEND_LISTEN && pie->answered) {
+		if (pie->calibrate) {
+			error = rtw88_rx_quiesce(&pie->hw, receive, pie);
+			if (error == 0)
+				error = rtw88_calibrate(&pie->hw);
+			if (error == 0)
+				error = rtw88_rx_resume(&pie->hw);
+		}
+		if (error != 0 || pie->switching)
+			return error;
+		pie->calibrate = false;
+		(void)open_clock(pie);
+		pie->send = SEND_OPEN;
+		open_transmit(pie);
+		rtw88_os_kick(pie->os);
+	} else if (pie->listen && pie->joined && pie->send == SEND_OPEN && !heard_lately(pie))
+		wait_transmit(pie);
+	return error;
+}
+
 static int32_t
 pages_field(const uint32_t pages[3], unsigned int field)
 {
@@ -817,11 +977,11 @@ tx_watch(struct rtw88_pie *pie, bool reopened)
 	error = rtw88_tx_free(&pie->hw, pages);
 	if (error != 0)
 		return error;
-	now = rtw88_os_now();
+	now = open_clock(pie);
 	if (pie->tx_draining && now >= pie->tx_drain_deadline)
 		return ETIMEDOUT;
 	rtw88_os_lock(pie->os);
-	rebase = reopened || pie->hw.tx_paused ||
+	rebase = reopened || (pie->hw.tx_paused && pie->send != SEND_LISTEN) ||
 	    (pie->pending & (P_STOP | P_RESET | P_HOST_RESET)) != 0 ||
 	    (!pie->tx_draining && (pie->paused || (pie->pending & (P_STATE | P_COUNTRY)) != 0));
 	rtw88_os_unlock(pie->os);
@@ -880,7 +1040,7 @@ defer_commands(struct rtw88_pie *pie, unsigned int flags,
 	rtw88_os_lock(pie->os);
 	first = !pie->tx_draining;
 	if (first)
-		pie->tx_drain_deadline = rtw88_os_now() + TX_DRAIN_NS;
+		pie->tx_drain_deadline = open_clock(pie) + TX_DRAIN_NS;
 	pie->tx_draining = true;
 	pie->paused = true;
 	pie->pending |= flags & (P_START | P_STATE | P_COUNTRY | P_EDCA |
@@ -1075,11 +1235,11 @@ worker(void *arg)
 	uint16_t response_rates = 0;
 	bool desired, closing, state_done = false, key_done = false, start_done = false;
 	bool stopping, start_reset, new_fault = false, recovered = false, cancelled = false;
-	bool settled = false;
+	bool settled = false, discard;
 	char country[2];
 	int error = 0, key_error = 0, irq_error;
 	const char *stage = "bus claim";
-	int16_t limit;
+	struct pie_rtw_reg_channel channel;
 	size_t count = 0;
 	uint64_t now;
 	rtw88_os_lock(pie->os);
@@ -1178,16 +1338,21 @@ worker(void *arg)
 		epoch++;
 		rtw88_os_unlock(pie->os);
 		pie->up = false;
-		if (!start_reset && pie->retries >= 3) {
+		discard = pie->discard;
+		pie->discard = false;
+		if (!start_reset && !discard && pie->retries >= 3) {
 			error = EIO;
 			pie_sdio_release(pie->function);
 			goto failed;
 		}
-		if (!start_reset)
+		if (!start_reset && !discard)
 			pie->retries++;
 		error = reset_card(pie);
-		if (error != 0)
+		if (error != 0) {
+			if (discard)
+				pie->retries++;
 			goto failed;
+		}
 		purge_transmit(pie);
 		wipe(&key, sizeof(key));
 		rtw88_os_lock(pie->os);
@@ -1205,18 +1370,37 @@ worker(void *arg)
 		pie80211_drv_restart(pie->driver);
 		return;
 	}
+	/* Frames cannot leave the queues while they are paused: a block ack session ends when they are open again. */
+	if ((flags & P_BA_STOP) != 0 && pie->send != SEND_OPEN &&
+	    (flags & (P_STOP | P_STATE | P_COUNTRY | P_KEY | P_DELETE_KEY)) == 0) {
+		flags &= ~(unsigned int)P_BA_STOP;
+		rtw88_os_lock(pie->os);
+		pie->pending |= P_BA_STOP;
+		rtw88_os_unlock(pie->os);
+	}
 	if ((flags & P_STOP) == 0 && ((flags & (P_COUNTRY | P_KEY | P_DELETE_KEY)) != 0 ||
 	    ((flags & (P_STATE | P_BA_STOP)) != 0 && pie->up))) {
 		stage = "transmit drain";
-		if (pie->tx_draining && rtw88_os_now() >= pie->tx_drain_deadline) {
+		if (pie->tx_draining && open_clock(pie) >= pie->tx_drain_deadline) {
 			error = ETIMEDOUT;
 			pie_sdio_release(pie->function);
 			goto failed;
 		}
 		error = rtw88_tx_quiesce(&pie->hw);
+		if (error == ETIMEDOUT && pie->hw.error == 0 && pie->send != SEND_OPEN) {
+			/* The frames that wait in the chip may not go out, here or on the next channel. */
+			pie_sdio_release(pie->function);
+			wipe(&key, sizeof(key));
+			pie->discard = true;
+			rtw88_os_lock(pie->os);
+			pie->paused = true;
+			pie->pending |= P_RESET;
+			rtw88_os_unlock(pie->os);
+			rtw88_os_kick(pie->os);
+			return;
+		}
 		if (error == ETIMEDOUT && pie->hw.error == 0) {
-			rtw88_write8(&pie->hw, 0x0522, 0);
-			pie->hw.tx_paused = false;
+			open_transmit(pie);
 			error = pie->hw.error;
 			if (error == 0) {
 				defer_commands(pie, flags, &key, key_epoch);
@@ -1248,10 +1432,8 @@ worker(void *arg)
 	    ((flags & P_STATE) != 0 && state.state != PIE80211_DRV_S_RUN))
 		disconnect(pie);
 	if ((flags & P_BA_STOP) != 0 && pie->up &&
-	    (flags & (P_STOP | P_STATE | P_COUNTRY | P_DISCONNECT)) == 0) {
-		rtw88_write8(&pie->hw, 0x0522, 0);
-		pie->hw.tx_paused = false;
-	}
+	    (flags & (P_STOP | P_STATE | P_COUNTRY | P_DISCONNECT)) == 0)
+		open_transmit(pie);
 	if ((flags & P_COUNTRY) != 0) {
 		stage = "country";
 		if ((flags & P_STOP) != 0)
@@ -1271,7 +1453,7 @@ worker(void *arg)
 			error = rtw88_phy_channel(&pie->hw, allowed[0].freq, allowed[0].max_eirp_mbm);
 			for (at = 0; at < count; at++) {
 				channels[at].freq = allowed[at].freq;
-				channels[at].flags = allowed[at].freq < 3000 ? PIE80211_DRV_CHAN_2GHZ : PIE80211_DRV_CHAN_5GHZ;
+				channels[at].flags = channel_flags(&allowed[at]);
 			}
 		}
 		pie_sdio_release(pie->function);
@@ -1324,12 +1506,23 @@ worker(void *arg)
 		if (error == 0)
 			error = rtw88_rx_quiesce(&pie->hw, receive, pie);
 		if (error == 0 && state.state != PIE80211_DRV_S_INIT) {
-			error = policy_limit(pie, state.freq, &limit);
+			error = policy_channel(pie, state.freq, &channel);
 			/* After the calibration of an authentication, the channel stays as it is until the station leaves. */
-			if (error == 0 && (state.state <= PIE80211_DRV_S_AUTH || pie->hw.freq != state.freq))
-				error = rtw88_phy_channel(&pie->hw, state.freq, limit);
-			if (error == 0 && state.state == PIE80211_DRV_S_AUTH)
-				error = rtw88_calibrate(&pie->hw);
+			if (error == 0 && (state.state <= PIE80211_DRV_S_AUTH || pie->hw.freq != state.freq)) {
+				if (pie->switching)
+					close_transmit(pie);
+				error = rtw88_phy_channel(&pie->hw, state.freq, channel.max_eirp_mbm);
+				pie->listen = channel.listen != 0;
+				if (state.state == PIE80211_DRV_S_AUTH || pie->send != SEND_CLOSED)
+					pie->send = pie->listen ? SEND_LISTEN : SEND_OPEN;
+				pie->switching = pie->answered = pie->calibrate = false;
+			}
+			if (error == 0 && state.state == PIE80211_DRV_S_AUTH) {
+				pie->signal = -100;
+				pie->calibrate = pie->listen;
+				if (!pie->listen)
+					error = rtw88_calibrate(&pie->hw);
+			}
 		}
 		if (error == 0) {
 			static const uint8_t legacy[] = {2,4,11,22,12,18,24,36,48,72,96,108};
@@ -1348,7 +1541,7 @@ worker(void *arg)
 				    &pie->rate_id, &pie->rate_mask);
 			if (state.state == PIE80211_DRV_S_RUN && error == 0) {
 				pie->short_gi = false;
-				if (state.ht && state.ht_mcs[0] != 0) {
+				if (state.ht && state.ht_mcs[0] != 0 && pie->hw.mcs_usable) {
 					rtw88_ht_ra(pie->hw.freq, state.ht_mcs[0], &pie->rate_id, &pie->rate_mask);
 					pie->short_gi = (state.ht_cap & RTW88_HT_CAP_SGI20) != 0;
 				}
@@ -1356,9 +1549,12 @@ worker(void *arg)
 			if (error == 0)
 				error = rtw88_state(&pie->hw, state.state, state.bssid, state.aid,
 			    state.beacon_int, state.erp, response_rates);
+			pie->joined = state.state >= PIE80211_DRV_S_AUTH && pie->send != SEND_CLOSED;
+			memcpy(pie->peer, state.bssid, sizeof(pie->peer));
+			if (state.state != PIE80211_DRV_S_INIT)
+				open_transmit(pie);
 			if (error == 0 && state.state == PIE80211_DRV_S_RUN) {
 				stage = "media connect";
-				memcpy(pie->peer, state.bssid, sizeof(pie->peer));
 				pie->heard = rtw88_os_now();
 				if (!pie->media_connected) {
 					error = rtw88_media_status(&pie->hw, true);
@@ -1409,10 +1605,8 @@ worker(void *arg)
 	}
 	if (error == 0 && (flags & (P_KEY | P_DELETE_KEY)) != 0 && pie->up) {
 		error = rtw88_rx_resume(&pie->hw);
-		if (error == 0) {
-			rtw88_write8(&pie->hw, 0x0522, 0);
-			pie->hw.tx_paused = false;
-		}
+		if (error == 0)
+			open_transmit(pie);
 	}
 	if (error == 0 && (flags & P_EDCA) != 0 && pie->up) {
 		stage = "EDCA";
@@ -1434,11 +1628,20 @@ active:
 		stage = "receive";
 		error = rtw88_rx_drain(&pie->hw, receive, pie);
 	}
+	if (error == 0 && pie->up && pie->switching)
+		leave_channel(pie);
+	else if (error == 0 && pie->up) {
+		stage = "listen";
+		error = listen_first(pie);
+	}
 	if (error == 0) {
 		now = rtw88_os_now();
 		if (pie->media_connected && now - pie->heard >= BEACON_WAIT_NS) {
 			pie->heard = now;
-			pie80211_drv_lost(pie->driver);
+			if (pie->send != SEND_OPEN)
+				pie80211_drv_recovery(pie->driver, PIE80211_RECOVERY_BEACONS, 1);
+			else
+				pie80211_drv_lost(pie->driver);
 		}
 		for (at = 0; at < TX_REPORT_SIZE; at++) {
 			if (pie->reports[at].cookie != 0 && now >= pie->reports[at].deadline) {
@@ -1638,7 +1841,7 @@ rtw88_pie_attach(struct rtw88_pie *pie, int *error)
 	description.nchan = (uint32_t)count;
 	for (at = 0; at < count; at++) {
 		description.chan[at].freq = allowed[at].freq;
-		description.chan[at].flags = allowed[at].freq < 3000 ? PIE80211_DRV_CHAN_2GHZ : PIE80211_DRV_CHAN_5GHZ;
+		description.chan[at].flags = channel_flags(&allowed[at]);
 	}
 	pie->driver = pie80211_drv_attach(&description, &operations, pie, error);
 	if (pie->driver == NULL)

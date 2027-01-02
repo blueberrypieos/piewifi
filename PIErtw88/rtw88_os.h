@@ -25,6 +25,8 @@ void rtw88_os_kick(struct rtw88_os *os);
 void rtw88_os_stop(struct rtw88_os *os);
 void rtw88_os_delay(unsigned int usec);
 uint64_t rtw88_os_now(void);
+/* usage: also counts the time in which the system sleeps. */
+uint64_t rtw88_os_continuous(void);
 void rtw88_os_error(const char *stage, uint32_t address, int error, int retry);
 void rtw88_os_failure(const char *stage, uint32_t address, int error);
 void rtw88_os_stop_error(const char *stage, uint32_t address, int error);

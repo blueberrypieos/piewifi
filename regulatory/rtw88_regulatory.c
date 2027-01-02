@@ -52,12 +52,12 @@ pie_rtw_reg_lookup(const char code[2], struct pie_rtw_reg_channel *channels,
 }
 
 int
-pie_rtw_reg_limit(const char code[2], uint16_t freq, int16_t *max_eirp_mbm)
+pie_rtw_reg_find(const char code[2], uint16_t freq, struct pie_rtw_reg_channel *channel)
 {
 	const struct pie_rtw_reg_country *c;
 	size_t lo, hi;
 
-	if (max_eirp_mbm == NULL)
+	if (channel == NULL)
 		return EINVAL;
 	c = find_country(code);
 	if (c == NULL)
@@ -69,7 +69,7 @@ pie_rtw_reg_limit(const char code[2], uint16_t freq, int16_t *max_eirp_mbm)
 		const struct pie_rtw_reg_channel *ch = &pie_rtw_reg_channels[mid];
 
 		if (freq == ch->freq) {
-			*max_eirp_mbm = ch->max_eirp_mbm;
+			*channel = *ch;
 			return 0;
 		}
 		if (freq < ch->freq)

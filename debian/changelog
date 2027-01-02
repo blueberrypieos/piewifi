@@ -1,3 +1,16 @@
+piewifi (13) blueberry-pie-os; urgency=medium
+
+  * The RG353V and the RG40XX H can join networks on channels with radar
+    detection, 52 to 144, for example channel 100. They send there only
+    while they hear the access point.
+  * PIErtw88 stops sending at once and joins again when the access point
+    announces another channel.
+  * PIErtw88 sets the transmit power for the HT rates too.
+  * pie-wifi scan waits until each channel had its turn, about nine seconds
+    with all channels. pie-wifi watch gives such a scan more time too.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 23:28:08 +0000
+
 piewifi (12) blueberry-pie-os; urgency=medium
 
   * The RG353V and the RG40XX H see networks on channels 36 to 48 in more

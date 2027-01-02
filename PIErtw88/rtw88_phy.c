@@ -3,6 +3,8 @@
  * Copyright (c) 2018-2021 Realtek Corporation
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  * Modified 2026-11-24: Native PIE PHY tables, serial RF writes and calibrated channel control.
+ * Modified 2026-12-31: Set the transmit power of MCS 0 to 7.
+ * Modified 2027-01-01: Keep a channel for the legacy rates if its limit is below the smallest step of MCS 0 to 7.
  */
 #include <errno.h>
 #include <string.h>
@@ -201,42 +203,47 @@ calibrated_power(struct rtw88_hw *hw, unsigned int channel, int16_t ceiling)
 {
 	const struct rtw_phy_pg_cfg_pair *pg = rtw8821c_bb_pg_type0_tbl.data;
 	const struct rtw_txpwr_lmt_cfg_pair *limits = rtw8821c_txpwr_lmt_type0_tbl.data;
-	int rates[12], limit[2] = {127, 127}, index[12];
+	int rates[20], limit[3] = {127, 127, 127}, index[20];
 	unsigned int band = channel <= 14 ? 0 : 1;
 	unsigned int rate, section, word;
 	int group = channel_group(channel), base, reference, offset, limit_offset, sar_offset;
 	size_t at;
 	if (group < 0 || ceiling < 0)
 		return EOPNOTSUPP;
-	for (at = 0; at < 12; at++)
+	for (at = 0; at < 20; at++)
 		rates[at] = -1;
 	for (at = 0; at < rtw8821c_bb_pg_type0_tbl.size; at++) {
 		if (pg[at].band != band || pg[at].rf_path != 0 || pg[at].tx_num != 0)
 			continue;
-		if (pg[at].addr < 0xc20 || pg[at].addr > 0xc28 || (pg[at].addr & 3) != 0)
+		if (pg[at].addr < 0xc20 || pg[at].addr > 0xc30 || (pg[at].addr & 3) != 0)
 			continue;
 		for (rate = 0; rate < 4; rate++)
 			rates[pg[at].addr - 0xc20 + rate] = bcd((uint8_t)(pg[at].data >> (8 * rate)));
 	}
 	for (at = 0; at < rtw8821c_txpwr_lmt_type0_tbl.size; at++) {
-		if (limits[at].band == band && limits[at].bw == 0 && limits[at].ch == channel && limits[at].rs < 2 && limits[at].txpwr_lmt < limit[limits[at].rs])
+		if (limits[at].band == band && limits[at].bw == 0 && limits[at].ch == channel && limits[at].rs < 3 && limits[at].txpwr_lmt < limit[limits[at].rs])
 			limit[limits[at].rs] = limits[at].txpwr_lmt;
 	}
-	for (rate = band == 0 ? 0 : 4; rate < 12; rate++) {
-		section = rate < 4 ? 0 : 1;
-		reference = rates[section == 0 ? 3 : 11];
+	hw->mcs_usable = true;
+	/* CCK, OFDM and MCS 0 to 7. */
+	for (rate = band == 0 ? 0 : 4; rate < 20; rate++) {
+		section = rate < 4 ? 0 : rate < 12 ? 1 : 2;
+		reference = rates[section == 0 ? 3 : section == 1 ? 11 : 19];
 		if (rates[rate] < 0 || reference < 0 || limit[section] == 127)
 			return EOPNOTSUPP;
 		if (band == 0) {
 			base = hw->calibration[0x10 + (section == 0 ? group : 6 + group)];
-			if (section == 1)
-				base += signed_nibble(hw->calibration[0x10 + 11]);
+			if (section != 0)
+				base += signed_nibble((uint8_t)(hw->calibration[0x10 + 11] >> (section == 1 ? 0 : 4)));
 		} else {
 			base = hw->calibration[0x10 + 18 + group];
-			base += signed_nibble(hw->calibration[0x10 + 18 + 14]);
+			base += signed_nibble((uint8_t)(hw->calibration[0x10 + 18 + 14] >> (section == 1 ? 0 : 4)));
 		}
-		if (base < 0 || base > 63)
-			return EOPNOTSUPP;
+		if (base < 0 || base > 63) {
+			if (section != 2)
+				return EOPNOTSUPP;
+			hw->mcs_usable = false;
+		}
 		offset = rates[rate] - reference;
 		limit_offset = limit[section] - reference;
 		sar_offset = ceiling / 50 - reference;
@@ -245,12 +252,18 @@ calibrated_power(struct rtw88_hw *hw, unsigned int channel, int16_t ceiling)
 		if (offset > sar_offset)
 			offset = sar_offset;
 		index[rate] = base + offset;
-		if (index[rate] < 0)
-			return EOPNOTSUPP;
+		if (index[rate] < 0) {
+			if (section != 2)
+				return EOPNOTSUPP;
+			hw->mcs_usable = false;
+		}
 		if (index[rate] > 63)
 			index[rate] = 63;
 	}
-	for (rate = band == 0 ? 0 : 4; rate < 12; rate += 4) {
+	/* The smallest step may be above their limit: the worker uses the legacy rates only. */
+	for (rate = 12; rate < 20 && !hw->mcs_usable; rate++)
+		index[rate] = 0;
+	for (rate = band == 0 ? 0 : 4; rate < 20; rate += 4) {
 		word = (unsigned int)index[rate] | (unsigned int)index[rate + 1] << 8 |
 		    (unsigned int)index[rate + 2] << 16 | (unsigned int)index[rate + 3] << 24;
 		rtw88_write32(hw, 0x1d00 + rate, word);

@@ -11,6 +11,7 @@
  * Modified 2026-12-06: Deliver BlockAck Request frames to the PIE reorder buffer.
  * Modified 2026-12-07: Require a Block Ack window of at least four frames for aggregation.
  * Modified 2026-12-31: Pass on that a frame has an ICV error.
+ * Modified 2027-01-01: Tell a frame without a measured signal from a weak one.
  */
 #include <errno.h>
 #include <string.h>
@@ -207,21 +208,21 @@ rx_signal(const uint8_t *phy, size_t len, uint8_t rfe)
 	static const int8_t gain1[] = {10, 6, 2, -2, -6, -10, -14, -17, -20, -24, -28, -31, -34, -37, -40, -44};
 	int strength;
 	if (len < 16)
-		return -100;
+		return 0;
 	if ((phy[0] & 15) == 0) {
 		unsigned int lna = ((phy[13] >> 5) & 7) | ((phy[14] >> 4) & 8);
 		if (rfe == 0 && lna >= sizeof(gain0))
-			return -120;
+			return 0;
 		strength = (rfe == 0 ? gain0[lna] : gain1[lna]) - 2 * (phy[13] & 31);
 	} else if ((phy[0] & 15) == 1) {
 		strength = (phy[1] & 0x7f) - 110;
 	} else {
-		return -100;
+		return 0;
 	}
 	if (strength < -127)
 		strength = -127;
-	if (strength > 0)
-		strength = 0;
+	if (strength > -1)
+		strength = -1;
 	return (int8_t)strength;
 }
 
@@ -253,7 +254,7 @@ rtw88_rx_parse(const uint8_t *buf, size_t len, uint16_t freq, uint8_t rfe,
 		packet.data = buf + at + size;
 		packet.freq = freq;
 		packet.timestamp = rtw88_get32(buf + at + 20);
-		packet.rssi = (w0 & BIT(26)) != 0 ? rx_signal(buf + at + RTW88_RXDESC + shift, info, rfe) : -100;
+		packet.rssi = (w0 & BIT(26)) != 0 ? rx_signal(buf + at + RTW88_RXDESC + shift, info, rfe) : 0;
 		packet.decrypted = (w0 & BIT(27)) == 0 && ((w0 >> 20) & 7) == 4;
 		packet.icv_error = (w0 & BIT(15)) != 0;
 		if (packet.c2h || ((w0 & BIT(14)) == 0 && payload <= RTW88_MAX_FRAME &&

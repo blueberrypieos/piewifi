@@ -89,6 +89,7 @@ struct rtw88_hw {
 	uint16_t h2c_seq;
 	uint8_t h2c_box;
 	uint32_t ch_param[3];
+	bool mcs_usable;	/* within the limits of the channel */
 	uint8_t scratch[RTW88_RX_BUFFER];
 };
 
@@ -109,7 +110,7 @@ struct rtw88_rx_packet {
 	const uint8_t *data;
 	size_t len;
 	uint16_t freq;
-	int8_t rssi;
+	int8_t rssi;	/* 0: not measured */
 	uint32_t timestamp;
 	bool c2h;
 	bool decrypted;
@@ -203,6 +204,7 @@ int rtw88_board_validate(const struct rtw88_board_profile *profile);
 int rtw88_board_limit(const struct rtw88_board_profile *profile, uint16_t freq, int16_t regulatory_eirp_mbm, int16_t *conducted_mbm);
 int rtw88_country_decode(const uint8_t raw[2], char country[2]);
 int rtw88_basic_rate(uint16_t freq, const uint8_t *rates, size_t count, uint8_t *descriptor_rate);
+bool rtw88_switch_announced(const uint8_t *frame, size_t len, const uint8_t bssid[6]);
 int rtw88_tx_descriptor(uint8_t *dst, size_t capacity, const uint8_t *frame,
     size_t len, const struct rtw88_tx_packet *tx);
 int rtw88_rx_parse(const uint8_t *buf, size_t len, uint16_t freq, uint8_t rfe,

@@ -36,11 +36,11 @@ of its firmware. `pie-wifi(8)` has the details.
 
 ## RG353V station support
 
-The initial RTL8821CS backend uses 20 MHz channels and legacy rates on
-2.4 and 5 GHz. It supports open networks and WPA2-PSK with CCMP.
-Data uses a fixed conservative negotiated legacy rate. Automatic rate
-control, HT, VHT, DFS channels, AP mode, Bluetooth and power saving are
-deferred.
+PIErtw88 drives the RTL8821CS on 2.4 and 5 GHz with 20 MHz channels. It
+supports open networks and WPA2-PSK with CCMP. Data uses the legacy rates
+and, with an HT access point, MCS 0 to 7 with aggregation. The chip's
+firmware chooses the rate. VHT, 40 and 80 MHz, AP mode, Bluetooth and
+power saving are deferred.
 
 Country settings use pinned wireless-regdb data under its ISC licence.
 The power calculation intersects country limits, chipset calibration and
@@ -48,8 +48,7 @@ board limits. The initial test profile caps conducted power at 10 dBm and
 reserves 6 dB for antenna gain. These are conservative bring-up settings,
 not measured antenna characteristics. Board RF validation remains pending.
 An unknown profile is rejected before radio initialisation. Channels with
-unsupported restrictions are excluded, and channels 52 to 144 in every
-country.
+unsupported restrictions are excluded.
 An unknown country or a country with no usable channels is rejected.
 On 5 GHz, the driver keeps its waiting times and its time on the channel
 within the limits for stations in that data, `wmmrule ETSI`, in every
@@ -57,6 +56,24 @@ country.
 
 When the driver has not heard the access point for 8 s, it asks it with a
 probe request. Without an answer it leaves after 5 s more and scans again.
+
+Channels with radar detection can be used as a station: 52 to 144, and
+others that the country marks. The access point looks for radar, and the
+driver sends only while it hears it:
+
+- A scan only listens. The first frame of a join waits for a beacon or a
+  probe answer.
+- After 1 s without the access point, and after a sleep of the system,
+  sending waits until it is heard. After 8 s, the driver leaves without
+  asking.
+- The power is at most 200 mW, or less if the country says so.
+
+On all channels, the driver stops sending as soon as the access point
+announces another channel, and scans again. If frames still wait in the
+chip then, the card is reset first, which takes a few seconds. An
+announcement is not protected, as management frame protection is not
+supported: somebody who imitates the access point can end the link with
+it.
 
 The driver needs the RK3566 internal-slot SDIO host in kernel pie10 or
 later. Matching is limited to the RTL8821CS SDIO function. The initial

@@ -62,7 +62,9 @@ It never stores the passphrase.
 The commands are:
 .Bl -tag -width indent
 .It Cm scan
-Scan, wait six seconds, then list the networks in range, one per line.
+Scan, wait until each channel had its turn, then list the networks in
+range, one per line.
+With all channels of 2.4 and 5 GHz this takes about nine seconds.
 A line holds the BSSID, the channel, the signal, the security and the
 SSID, separated by tabs.
 The scan is passive: the chip listens for the networks' beacons.
@@ -127,6 +129,9 @@ It decides the channels and the transmit power.
 The RTL8821CS and RTL8733BU drivers use the country's channels for
 indoors.
 Some countries do not allow all of them outdoors, often channels 36 to 48.
+On channels with radar detection, 52 to 144 and others that the country
+marks, the RTL8821CS driver sends only while it hears the access point.
+The RTL8733BU driver has channels of the 2.4 GHz band only.
 .Pp
 Without a stored country, the RTL8821CS and RTL8733BU drivers use only
 what is allowed worldwide: channels 1 to 11 of the 2.4 GHz band for
@@ -190,6 +195,9 @@ start and after each accepted restart request.
 If the driver tries to join a network in these 12 seconds, it gets 30 as
 well.
 A join that is under way gets 12 seconds more.
+Where the scan of all channels takes long, these 12 seconds are the time
+of the scan and 8 seconds, about 16 seconds with all channels of 2.4 and
+5 GHz, and the requests come later by the difference.
 A start error ends the wait early.
 After this wait it adds a delay of 1, 2, 4 and then 8 seconds.
 When each start succeeds and the driver finds no network, the first

@@ -12,6 +12,8 @@
  * Modified 2026-12-31: Wait until the shared transmit pages are free as well.
  * Modified 2026-12-31: Keep the channel access on 5 GHz within the limits for stations.
  * Modified 2026-12-31: Set the channel access at each authentication.
+ * Modified 2026-12-31: Wait at most 80 ms for the transmit queues.
+ * Modified 2027-01-01: Leave the pause of the transmit queues to the worker.
  */
 #include <errno.h>
 #include <string.h>
@@ -540,7 +542,7 @@ rtw88_tx_quiesce(struct rtw88_hw *hw)
 				empty = false;
 		if (hw->error != 0)
 			return hw->error;
-		if (empty || retry == 5)
+		if (empty || retry == 4)
 			break;
 		rtw88_delay(hw, 20000);
 	}
@@ -648,8 +650,6 @@ rtw88_state(struct rtw88_hw *hw, int state, const uint8_t bssid[6],
 	/* Until the access point has given its own values. */
 	for (i = 0; i < 4 && state == 2; i++)
 		(void)rtw88_edca(hw, (unsigned int)i, station_5ghz[i].aifsn, station_5ghz[i].ecwmin, station_5ghz[i].ecwmax, 0);
-	rtw88_write8(hw, REG_TXPAUSE, state == 0 ? 0xff : 0);
-	hw->tx_paused = state == 0;
 	return hw->error;
 }
 

@@ -21,6 +21,8 @@
 #define PIE80211_CMD_ADDRESS		0x5057000c
 /* As JOIN_ADD, but a link to another network stays up. */
 #define PIE80211_CMD_JOIN_STORED	0x5057000d
+/* usage: the time in ms, a uint32_t, in which a scan listens on each channel once. */
+#define PIE80211_CMD_SCAN_TIME		0x5057000e
 
 #define PIE80211_SSID_MAX		32
 #define PIE80211_PSK_LEN		32
@@ -57,6 +59,7 @@
 #define PIE80211_RECOVERY_FIRMWARE	4
 #define PIE80211_RECOVERY_DRIVER	5
 #define PIE80211_RECOVERY_TRANSMIT	6
+#define PIE80211_RECOVERY_SWITCH	7
 
 struct pie80211_ssid {
 	uint8_t len;

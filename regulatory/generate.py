@@ -3,8 +3,9 @@
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 #
 # usage: generate.py DB OUTPUT [--license FILE] [--manifest FILE]
-# Channels 52 to 144 are left out in every country, also where the data names
-# no radar detection for them.
+# Channels with radar detection are marked: listen before sending. Channels 52
+# to 144 have the mark in every country, also where the data names no radar
+# detection for them.
 
 import argparse
 from dataclasses import dataclass
@@ -25,10 +26,12 @@ RULE = re.compile(
 )
 FREQUENCIES = tuple(2412 + 5 * i for i in range(13)) + tuple(
     5000 + 5 * ch
-    for ch in tuple(range(36, 49, 4)) + tuple(range(149, 166, 4))
+    for ch in tuple(range(36, 65, 4)) + tuple(range(100, 145, 4)) + tuple(range(149, 166, 4))
 )
 # A country's channels are those for use indoors.
 HARMLESS = ("AUTO-BW", "NO-OUTDOOR")
+# The most for a station that does not look for radar itself, 200 mW.
+LISTEN_MBM = 2300
 # The limits for stations that rtw88_edca() keeps on 5 GHz.
 WMM_KEPT = {
     "ETSI": [
@@ -47,6 +50,7 @@ class Rule:
     bandwidth_khz: int
     eirp_mbm: int
     restricted: bool
+    radar: bool
 
 
 def khz(value):
@@ -117,10 +121,12 @@ def parse(text):
                 flags = []
             harmless = set(HARMLESS)
             if low >= 5000000:
+                harmless.add("DFS")
                 harmless.update("wmmrule=" + name for name, limits in WMM_KEPT.items()
                                 if wmm.get(name) == limits)
             current.append(Rule(low, high, bandwidth, power_mbm(eirp, unit),
-                                any(flag not in harmless for flag in flags)))
+                                any(flag not in harmless for flag in flags),
+                                "DFS" in flags))
         except (ValueError, InvalidOperation) as error:
             raise ValueError(f"line {lineno}: {error}") from error
     if not countries:
@@ -136,7 +142,9 @@ def allowed_channels(rules):
                    if r.low_khz <= low and r.high_khz >= high
                    and r.bandwidth_khz >= 20000]
         if matches and not any(r.restricted for r in matches):
-            channels.append((freq, min(r.eirp_mbm for r in matches)))
+            listen = 5250 < freq < 5735 or any(r.radar for r in matches)
+            power = min(r.eirp_mbm for r in matches)
+            channels.append((freq, min(power, LISTEN_MBM) if listen else power, listen))
     return channels
 
 
@@ -160,7 +168,8 @@ def render(countries, license_text):
               "struct pie_rtw_reg_country {", "\tchar code[2];",
               "\tuint16_t first;", "\tuint16_t count;", "};", "",
               "static const struct pie_rtw_reg_channel pie_rtw_reg_channels[] = {"]
-    lines.extend(f"\t{{ {freq}, {power} }}," for freq, power in (all_channels or [(0, 0)]))
+    lines.extend(f"\t{{ {freq}, {power}, {int(listen)} }},"
+                 for freq, power, listen in (all_channels or [(0, 0, 0)]))
     lines += ["};", "", "static const struct pie_rtw_reg_country pie_rtw_reg_countries[] = {"]
     lines.extend(f"\t{{ {{ '{code[0]}', '{code[1]}' }}, {first}, {count} }},"
                  for code, first, count in indices)

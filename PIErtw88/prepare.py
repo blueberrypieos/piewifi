@@ -69,6 +69,10 @@ mac_end = chip.index('static void rtw8821c_cfg_ldo25(', mac_start)
 mac = chip[mac_start:mac_end]
 mac = mac.replace('static int rtw8821c_mac_init(struct rtw_dev *rtwdev)',
                   'static int rtw88_chip_mac_init(struct rtw88_hw *rtwdev)')
+pause = 'rtw_write16(rtwdev, REG_TXPAUSE, 0);'
+if mac.count(pause) != 1:
+    raise SystemExit('unexpected transmit pause')
+mac = mac.replace(pause, 'rtw_write16(rtwdev, REG_TXPAUSE, 0xff);')
 mac = re.sub(r'/\*.*?\*/', '', mac, flags=re.S)
 (out / 'rtw88_mac.inc').write_text(realtek_notice + mac)
 phy_names = ['rtw8821c_switch_rf_set', 'rtw8821c_set_channel_rf',

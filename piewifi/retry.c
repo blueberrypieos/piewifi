@@ -15,11 +15,29 @@
 #define FAILED_MS	60000
 #define SLOW_MS		600000
 
+/*
+ * The driver chooses a network when it has been on each channel. The start and
+ * the join take up to 4 s each. The longest time of a wait counts: during a
+ * join the driver names only the channels of one band.
+ */
+static uint64_t
+join_time(const char *name, uint64_t longest, int (*command)(const char *, unsigned long, void *, size_t, int))
+{
+	uint32_t scan;
+
+	if (longest < JOIN_MS)
+		longest = JOIN_MS;
+	if (command(name, PIE80211_CMD_SCAN_TIME, &scan, sizeof(scan), 0) != 0 || scan + 8000 < longest)
+		return longest;
+	return scan + 8000;
+}
+
 int
 retry_watch(struct retry *r, const char *name, uint64_t now,
     int (*command)(const char *, unsigned long, void *, size_t, int))
 {
 	struct pie80211_watch st;
+	uint64_t join;
 	int error;
 
 	if (r->unsupported)
@@ -36,18 +54,22 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 		r->linked = 1;
 		return 0;
 	}
+	join = join_time(name, r->join, command);
 	if (r->join_by == 0)
-		r->join_by = now + (r->linked ? LOST_MS : JOIN_MS);
+		r->join_by = now + (r->linked ? LOST_MS : join);
+	else if (join > r->join && r->join_by < now + join)
+		r->join_by = now + join;
+	r->join = join;
 	/* Joins that fail are the driver's to repeat. One that finds no network may be deaf. */
 	if (st.state >= PIE80211_STATE_AUTH && !r->linked && !r->found) {
 		r->found = 1;
-		r->join_by += LOST_MS - JOIN_MS;
-		if (r->join_by < now + JOIN_MS)
-			r->join_by = now + JOIN_MS;
+		r->join_by += LOST_MS - join;
+		if (r->join_by < now + join)
+			r->join_by = now + join;
 	}
 	if (st.start_error == 0 && now >= r->join_by && !r->joining && st.state >= PIE80211_STATE_AUTH) {
 		r->joining = 1;
-		r->join_by = now + JOIN_MS;
+		r->join_by = now + join;
 	}
 	if (st.start_error == 0 && now < r->join_by) {
 		r->retry_at = 0;
@@ -88,8 +110,27 @@ retry_watch(struct retry *r, const char *name, uint64_t now,
 	}
 	r->linked = r->joining = r->found = 0;
 	r->retry_at = 0;
-	r->join_by = now + JOIN_MS;
+	r->join_by = now + join;
 	return 1;
+}
+
+void
+wifi_wait_scan(int (*call)(unsigned long, void *, size_t, int), unsigned int (*pause)(unsigned int))
+{
+	uint32_t msec, longest = 0;
+	unsigned int left = 0;
+
+	for (;; left--) {
+		if (call(PIE80211_CMD_SCAN_TIME, &msec, sizeof(msec), 0) != 0)
+			msec = longest != 0 ? 0 : 6000;
+		if (msec > longest) {
+			longest = msec;
+			left = (msec + 999) / 1000;
+		}
+		if (left == 0)
+			return;
+		pause(1);
+	}
 }
 
 int

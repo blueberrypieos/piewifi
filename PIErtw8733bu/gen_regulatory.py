@@ -25,7 +25,8 @@ def receive_mask(rules):
 
 
 def transmit_rules(rules):
-    mask,ceilings,powers = 0,[],dict(generator.allowed_channels(rules))
+    mask,ceilings = 0,[]
+    powers = {frequency: power for frequency,power,listen in generator.allowed_channels(rules) if not listen}
     for channel in range(1,15):
         power = powers.get(2407+channel*5)
         if power is not None:

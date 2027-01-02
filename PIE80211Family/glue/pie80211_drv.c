@@ -13,6 +13,7 @@
 
 #define DRV_DWELL_MSEC		200
 #define DRV_DWELL_HOME_MSEC	600
+#define DRV_TUNE_MSEC		10	/* for the change to a channel */
 #define DRV_RXQ_MAX		256
 #define DRV_PORT_SEC		10
 
@@ -78,6 +79,7 @@ struct pie80211_drv {
 	struct task d_rejoin_task;
 	int d_rejoining;
 	u_int d_home_chan;
+	uint8_t d_listen[howmany(IEEE80211_CHAN_MAX + 1, NBBY)];
 	uint32_t d_recoveries;
 	uint32_t d_recovery_reason;
 	uint64_t d_recovery_ns;
@@ -499,6 +501,18 @@ drv_dwell(struct pie80211_drv *d)
 
 	return d->d_home_chan != 0 && ic->ic_bss != NULL &&
 	    ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) == d->d_home_chan ? DRV_DWELL_HOME_MSEC : DRV_DWELL_MSEC;
+}
+
+static uint32_t
+drv_scan_msec(struct pie80211_drv *d)
+{
+	uint32_t msec = DRV_DWELL_HOME_MSEC - DRV_DWELL_MSEC;
+	u_int i;
+
+	for (i = 0; i <= IEEE80211_CHAN_MAX; i++)
+		if (isset(d->d_ic.ic_chan_active, i))
+			msec += DRV_DWELL_MSEC + DRV_TUNE_MSEC;
+	return msec;
 }
 
 static void
@@ -1104,7 +1118,8 @@ drv_lost_task(void *arg)
 	struct pie80211_drv *d = arg;
 	struct ieee80211com *ic = &d->d_ic;
 
-	if (ic->ic_state == IEEE80211_S_RUN && ic->ic_mgt_timer == 0)
+	if (ic->ic_state == IEEE80211_S_RUN && ic->ic_mgt_timer == 0 &&
+	    isclr(d->d_listen, ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan)))
 		IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_PROBE_REQ, 0);
 }
 
@@ -1390,6 +1405,8 @@ drv_attach_gated(void *arg)
 		}
 		if (ISSET(c->flags, PIE80211_DRV_CHAN_PASSIVE))
 			SET(ic->ic_channels[chan].ic_flags, IEEE80211_CHAN_PASSIVE);
+		if (ISSET(c->flags, PIE80211_DRV_CHAN_LISTEN))
+			setbit(d->d_listen, chan);
 		if (d->d_ht)
 			SET(ic->ic_channels[chan].ic_flags, IEEE80211_CHAN_HT);
 	}
@@ -1507,7 +1524,7 @@ drv_channels_gated(void *arg)
 		const struct pie80211_drv_chan *c = &a->channels[i];
 
 		if ((c->flags & ~(PIE80211_DRV_CHAN_2GHZ | PIE80211_DRV_CHAN_5GHZ |
-		    PIE80211_DRV_CHAN_PASSIVE)) != 0)
+		    PIE80211_DRV_CHAN_PASSIVE | PIE80211_DRV_CHAN_LISTEN)) != 0)
 			return;
 		flags = c->flags & (PIE80211_DRV_CHAN_2GHZ | PIE80211_DRV_CHAN_5GHZ);
 		if (flags != PIE80211_DRV_CHAN_2GHZ && flags != PIE80211_DRV_CHAN_5GHZ)
@@ -1537,6 +1554,7 @@ drv_channels_gated(void *arg)
 	d->d_state_busy = d->d_state_again = 0;
 	ieee80211_free_allnodes(ic, 0);
 	memset(ic->ic_channels, 0, sizeof(ic->ic_channels));
+	memset(d->d_listen, 0, sizeof(d->d_listen));
 	ic->ic_modecaps = 0;
 	ic->ic_curmode = IEEE80211_MODE_AUTO;
 	ic->ic_ibss_chan = NULL;
@@ -1554,6 +1572,8 @@ drv_channels_gated(void *arg)
 			SET(ic->ic_channels[channel].ic_flags, IEEE80211_CHAN_HT);
 		if (ISSET(c->flags, PIE80211_DRV_CHAN_PASSIVE))
 			SET(ic->ic_channels[channel].ic_flags, IEEE80211_CHAN_PASSIVE);
+		if (ISSET(c->flags, PIE80211_DRV_CHAN_LISTEN))
+			setbit(d->d_listen, channel);
 	}
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ieee80211_channel_init(&ic->ic_if);
@@ -1701,6 +1721,7 @@ static const struct {
 	{ PIE80211_CMD_RECOVER, 0, 1, 1 },
 	{ PIE80211_CMD_RECOVERY_STATUS, sizeof(struct pie80211_recovery_status), 0, 0 },
 	{ PIE80211_CMD_ADDRESS, sizeof(struct pie80211_address), 0, 0 },
+	{ PIE80211_CMD_SCAN_TIME, sizeof(uint32_t), 0, 0 },
 };
 
 int
@@ -1748,6 +1769,14 @@ pie80211_drv_ioctl(struct pie80211_drv *d, uint32_t cmd, void *data, size_t len)
 		return d->d_fmops != NULL && d->d_fmops->made_address != NULL ?
 		    d->d_fmops->made_address(d->d_softc, ((struct pie80211_address *)data)->bytes) :
 		    EOPNOTSUPP;
+	}
+	if (cmd == PIE80211_CMD_SCAN_TIME) {
+		if (d->d_fmops != NULL)
+			return EOPNOTSUPP;
+		if (len != sizeof(uint32_t))
+			return EINVAL;
+		*(uint32_t *)data = drv_scan_msec(d);
+		return 0;
 	}
 	if (cmd == PIE80211_CMD_WATCH || cmd == PIE80211_CMD_RECOVER) {
 		if (d->d_reset_start == NULL)
@@ -2002,6 +2031,7 @@ drv_record_recovery(struct pie80211_drv *d, uint32_t reason, int rejoin)
 		[PIE80211_RECOVERY_FIRMWARE] = "the firmware stopped",
 		[PIE80211_RECOVERY_DRIVER] = "a driver error",
 		[PIE80211_RECOVERY_TRANSMIT] = "the access point does not hear the station",
+		[PIE80211_RECOVERY_SWITCH] = "the access point changes its channel",
 	};
 
 	pie80211_lock();
