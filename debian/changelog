@@ -1,3 +1,20 @@
+piewifi (12) blueberry-pie-os; urgency=medium
+
+  * The RG353V and the RG40XX H see networks on channels 36 to 48 in more
+    countries, for example in Australia. A country's channels are now
+    those for use indoors.
+  * PIErtw88 joins a network on 5 GHz if its signal there is good, also
+    when it is stronger on 2.4 GHz.
+  * PIErtw88 also uses channels 36 to 48 in Europe. On 5 GHz it keeps to
+    the channel access limits that apply there.
+  * PIErtw88 leaves an access point that has gone silent, and scans again.
+  * PIErtw88 no longer uses channels 52 to 144 in Panama.
+  * PIErtw8733bu can be used in Belarus, Egypt, Indonesia, Oman, Qatar,
+    Syria and Ukraine.
+  * pie-wifi scan waits six seconds, for the longer list of channels.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 22:38:49 +0000
+
 piewifi (11) blueberry-pie-os; urgency=medium
 
   * PIErtw88 joins faster and more reliably after a change of the country,

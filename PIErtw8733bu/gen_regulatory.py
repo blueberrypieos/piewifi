@@ -25,15 +25,12 @@ def receive_mask(rules):
 
 
 def transmit_rules(rules):
-    mask,ceilings = 0,[]
+    mask,ceilings,powers = 0,[],dict(generator.allowed_channels(rules))
     for channel in range(1,15):
-        frequency = 2484 if channel == 14 else 2407+channel*5
-        lo,hi = frequency*1000-10000,frequency*1000+10000
-        active = [r.eirp_mbm//25 for r in rules if r.low_khz<=lo and r.high_khz>=hi and
-                  r.bandwidth_khz>=20000 and not r.restricted]
-        if active and channel<14:
+        power = powers.get(2407+channel*5)
+        if power is not None:
             mask |= 1<<(channel-1)
-            ceilings.append(max(-128,min(127,min(active))))
+            ceilings.append(max(-128,min(127,power//25)))
         else: ceilings.append(-128)
     return mask,ceilings
 

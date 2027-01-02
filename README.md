@@ -24,7 +24,9 @@ Set the country the device is used in before joining a network:
     pie-wifi country XX
 
 XX is the country's two-letter code. No package sets one. The setting is
-kept in `/var/db/wifi/country` and used again after a restart.
+kept in `/var/db/wifi/country` and used again after a restart. PIErtw88 and
+PIErtw8733bu use the country's channels for indoors. Some countries do not
+allow all of them outdoors, often channels 36 to 48.
 
 Without a country, PIErtw88 and PIErtw8733bu use the worldwide rules:
 they join networks on 2.4 GHz channels 1 to 11 only, and on no 5 GHz
@@ -46,8 +48,15 @@ board limits. The initial test profile caps conducted power at 10 dBm and
 reserves 6 dB for antenna gain. These are conservative bring-up settings,
 not measured antenna characteristics. Board RF validation remains pending.
 An unknown profile is rejected before radio initialisation. Channels with
-unsupported restrictions are excluded.
+unsupported restrictions are excluded, and channels 52 to 144 in every
+country.
 An unknown country or a country with no usable channels is rejected.
+On 5 GHz, the driver keeps its waiting times and its time on the channel
+within the limits for stations in that data, `wmmrule ETSI`, in every
+country.
+
+When the driver has not heard the access point for 8 s, it asks it with a
+probe request. Without an answer it leaves after 5 s more and scans again.
 
 The driver needs the RK3566 internal-slot SDIO host in kernel pie10 or
 later. Matching is limited to the RTL8821CS SDIO function. The initial

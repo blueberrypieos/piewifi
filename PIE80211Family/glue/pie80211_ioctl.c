@@ -153,14 +153,6 @@ node_security(const struct ieee80211_node *ni)
 	return PIE80211_SEC_OPEN;
 }
 
-static int8_t
-node_rssi(const struct ieee80211com *ic, const struct ieee80211_node *ni)
-{
-	if (ic->ic_max_rssi == 0)
-		return (int8_t)ni->ni_rssi;
-	return (int8_t)((int)ni->ni_rssi - PIE80211_RSSI_OFFSET);
-}
-
 struct nodes_walk {
 	struct ieee80211com *ic;
 	struct pie80211_nodes *out;
@@ -177,7 +169,7 @@ nodes_one(void *arg, struct ieee80211_node *ni)
 	info = &w->out->nodes[w->out->count++];
 	memcpy(info->bssid, ni->ni_bssid, sizeof(info->bssid));
 	info->channel = (uint8_t)ieee80211_chan2ieee(w->ic, ni->ni_chan);
-	info->rssi = node_rssi(w->ic, ni);
+	info->rssi = (int8_t)ni->ni_rssi;
 	info->security = (uint8_t)node_security(ni);
 	info->ssid.len = ni->ni_esslen;
 	memcpy(info->ssid.bytes, ni->ni_essid, ni->ni_esslen);
@@ -197,7 +189,7 @@ status(struct ieee80211com *ic, struct pie80211_status *out)
 		return 0;
 	memcpy(out->bssid, ni->ni_bssid, sizeof(out->bssid));
 	out->channel = (uint8_t)ieee80211_chan2ieee(ic, ni->ni_chan);
-	out->rssi = node_rssi(ic, ni);
+	out->rssi = (int8_t)ni->ni_rssi;
 	if (ni->ni_esslen <= PIE80211_SSID_MAX) {
 		out->ssid.len = ni->ni_esslen;
 		memcpy(out->ssid.bytes, ni->ni_essid, ni->ni_esslen);

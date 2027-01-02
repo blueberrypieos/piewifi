@@ -39,6 +39,7 @@
 #define RECOVERY_WINDOW_NS UINT64_C(60000000000)
 #define TX_STALL_NS UINT64_C(2000000000)
 #define TX_DRAIN_NS (2 * TX_STALL_NS)
+#define BEACON_WAIT_NS UINT64_C(8000000000)
 #define RETRY_STEPS 13
 
 struct rtw88_queued {
@@ -93,6 +94,8 @@ struct rtw88_pie {
 	bool reset_on_start;
 	bool tx_draining;
 	bool media_connected;
+	uint8_t peer[6];
+	uint64_t heard;
 	bool leave_ready;
 	bool leave_waiting;
 	bool leave_done;
@@ -616,6 +619,8 @@ receive(void *arg, const struct rtw88_rx_packet *packet)
 	}
 	if (!pie->up || (packet->decrypted && !pie->hw.key_valid))
 		return 0;
+	if (packet->len >= 16 && memcmp(packet->data + 10, pie->peer, 6) == 0)
+		pie->heard = rtw88_os_now();
 	m = pie80211_m_frombuf(packet->data, packet->len, 0);
 	if (m == NULL)
 		return 0;
@@ -1353,6 +1358,8 @@ worker(void *arg)
 			    state.beacon_int, state.erp, response_rates);
 			if (error == 0 && state.state == PIE80211_DRV_S_RUN) {
 				stage = "media connect";
+				memcpy(pie->peer, state.bssid, sizeof(pie->peer));
+				pie->heard = rtw88_os_now();
 				if (!pie->media_connected) {
 					error = rtw88_media_status(&pie->hw, true);
 					pie->media_connected = error == 0;
@@ -1409,8 +1416,12 @@ worker(void *arg)
 	}
 	if (error == 0 && (flags & P_EDCA) != 0 && pie->up) {
 		stage = "EDCA";
-		for (at = 0; at < 4 && error == 0; at++)
+		for (at = 0; at < 4 && error == 0; at++) {
 			error = rtw88_edca(&pie->hw, at, edca[at].aifsn, edca[at].ecwmin, edca[at].ecwmax, edca[at].txop);
+			/* The chip keeps its values if the access point sends some that cannot be used. */
+			if (error == EINVAL)
+				error = pie->hw.error;
+		}
 	}
 active:
 	rtw88_os_lock(pie->os);
@@ -1425,6 +1436,10 @@ active:
 	}
 	if (error == 0) {
 		now = rtw88_os_now();
+		if (pie->media_connected && now - pie->heard >= BEACON_WAIT_NS) {
+			pie->heard = now;
+			pie80211_drv_lost(pie->driver);
+		}
 		for (at = 0; at < TX_REPORT_SIZE; at++) {
 			if (pie->reports[at].cookie != 0 && now >= pie->reports[at].deadline) {
 				pie80211_drv_tx_done(pie->driver, pie->reports[at].cookie, 0);

@@ -10,6 +10,8 @@
  * Modified 2026-12-06: Report a timeout when transmit queues do not drain on PIE.
  * Modified 2026-12-31: Leave group frames to net80211 and keep the group key slots of the chip empty.
  * Modified 2026-12-31: Wait until the shared transmit pages are free as well.
+ * Modified 2026-12-31: Keep the channel access on 5 GHz within the limits for stations.
+ * Modified 2026-12-31: Set the channel access at each authentication.
  */
 #include <errno.h>
 #include <string.h>
@@ -604,6 +606,16 @@ rtw88_key(struct rtw88_hw *hw, const uint8_t addr[6], const uint8_t key[16])
 	return hw->error;
 }
 
+/*
+ * The limits for a station on 5 GHz in the regulatory data, wmmrule ETSI: at
+ * least this wait and these windows, and at most this time on the channel, in
+ * units of 32 us. They hold in all countries. Best effort, background, video
+ * and voice. The waits and windows are also those of a join on 2.4 GHz.
+ */
+static const struct access {
+	uint8_t aifsn, ecwmin, ecwmax, txop;
+} station_5ghz[4] = {{3, 4, 10, 187}, {7, 4, 10, 187}, {2, 3, 4, 125}, {2, 2, 3, 62}};
+
 int
 rtw88_state(struct rtw88_hw *hw, int state, const uint8_t bssid[6],
     uint16_t aid, uint16_t beacon_interval, uint8_t erp, uint16_t response_rates)
@@ -633,6 +645,9 @@ rtw88_state(struct rtw88_hw *hw, int state, const uint8_t bssid[6],
 		rtw_write32_set(hw, REG_RCR, BIT_CBSSID_DATA | BIT_CBSSID_BCN);
 	else
 		rtw_write32_clr(hw, REG_RCR, BIT_CBSSID_DATA | BIT_CBSSID_BCN);
+	/* Until the access point has given its own values. */
+	for (i = 0; i < 4 && state == 2; i++)
+		(void)rtw88_edca(hw, (unsigned int)i, station_5ghz[i].aifsn, station_5ghz[i].ecwmin, station_5ghz[i].ecwmax, 0);
 	rtw88_write8(hw, REG_TXPAUSE, state == 0 ? 0xff : 0);
 	hw->tx_paused = state == 0;
 	return hw->error;
@@ -646,6 +661,18 @@ rtw88_edca(struct rtw88_hw *hw, unsigned int ac, uint8_t aifsn,
 	uint32_t value, aifs;
 	if (ac >= 4 || ecwmin > 15 || ecwmax > 15 || aifsn > 15 || ecwmin > ecwmax)
 		return EINVAL;
+	if (hw->freq > 5000) {
+		const struct access *least = &station_5ghz[ac];
+		if (aifsn < least->aifsn)
+			aifsn = least->aifsn;
+		if (ecwmin < least->ecwmin)
+			ecwmin = least->ecwmin;
+		if (ecwmax < least->ecwmax)
+			ecwmax = least->ecwmax;
+		/* 0 is one frame or aggregate. The chip makes them up to 3.6 ms long, over the limit of voice only. */
+		if (txop > least->txop || (txop == 0 && ac == 3))
+			txop = least->txop;
+	}
 	aifs = (uint32_t)((hw->freq > 5000 ? 16 : 10) +
 	    (hw->slot_time == 20 ? 20 : 9) * aifsn);
 	if (aifs > 255)

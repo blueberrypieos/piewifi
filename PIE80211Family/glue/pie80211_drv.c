@@ -923,7 +923,7 @@ drv_rx_one(struct pie80211_drv *d, struct mbuf *m, struct mbuf_list *ml)
 	struct ieee80211_rxinfo rxi;
 	struct ieee80211_node *ni;
 	struct ieee80211_key *k;
-	int rssi, hdrlen;
+	int hdrlen;
 
 	if (ISSET(m->m_pkthdr.ph_rxflags, PIE80211_DRV_RX_DECRYPTED) &&
 	    !drv_rx_key_valid(&ic->ic_if, m)) {
@@ -940,11 +940,14 @@ drv_rx_one(struct pie80211_drv *d, struct mbuf *m, struct mbuf_list *ml)
 		return;
 	wh = mtod(m, struct ieee80211_frame *);
 	memset(&rxi, 0, sizeof(rxi));
-	rssi = m->m_pkthdr.ph_rssi + PIE80211_RSSI_OFFSET;
-	rxi.rxi_rssi = MAX(0, MIN(rssi, PIE80211_RSSI_OFFSET));
+	/* In dBm, as net80211's limits for a good signal on 5 GHz. */
+	rxi.rxi_rssi = (uint8_t)MIN(m->m_pkthdr.ph_rssi, -1);
 	rxi.rxi_tstamp = m->m_pkthdr.ph_tstamp;
 	if (m->m_pkthdr.ph_freq != 0)
 		rxi.rxi_chan = (uint8_t)ieee80211_mhz2ieee(m->m_pkthdr.ph_freq, 0);
+	/* Any frame of the access point answers drv_lost_task(). */
+	if (ic->ic_state == IEEE80211_S_RUN && IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid))
+		ic->ic_mgt_timer = 0;
 	ni = ieee80211_find_rxnode(ic, wh);
 	if (d->d_group_ccmp && ISSET(wh->i_fc[1],IEEE80211_FC1_PROTECTED) &&
 	    !ISSET(m->m_pkthdr.ph_rxflags,PIE80211_DRV_RX_DECRYPTED)) {
@@ -1352,7 +1355,7 @@ drv_attach_gated(void *arg)
 	ifp->if_pie_arg = d;
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
-	ic->ic_caps = IEEE80211_C_RSN | IEEE80211_C_QOS;
+	ic->ic_caps = IEEE80211_C_RSN | IEEE80211_C_QOS | IEEE80211_C_SCANALLBAND;
 	if (ISSET(desc->caps, PIE80211_DRV_CAP_SHORT_PREAMBLE))
 		SET(ic->ic_caps, IEEE80211_C_SHPREAMBLE);
 	if (ISSET(desc->caps, PIE80211_DRV_CAP_SHORT_SLOT))
@@ -1371,7 +1374,6 @@ drv_attach_gated(void *arg)
 		ic->ic_ampdu_tx_start = drv_ampdu_tx_start;
 		ic->ic_ampdu_tx_stop = drv_ampdu_tx_stop;
 	}
-	ic->ic_max_rssi = PIE80211_RSSI_OFFSET;
 	memcpy(ic->ic_myaddr, desc->addr, sizeof(ic->ic_myaddr));
 	for (i = 0; i < desc->nchan; i++) {
 		c = &desc->chan[i];

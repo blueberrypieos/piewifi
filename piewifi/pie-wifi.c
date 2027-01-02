@@ -340,7 +340,7 @@ cmd_scan(void)
 	uint32_t i;
 
 	if (drv(PIE80211_CMD_SCAN, NULL, 0, 1) == 0)
-		sleep(4);
+		sleep(6);
 	else if (errno == EISCONN)
 		warnx("%s is joined to a network and does not scan; the networks it saw before:",
 		    wname());

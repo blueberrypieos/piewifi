@@ -12,6 +12,5 @@
 
 #define NVLAN			0
 #define NBRIDGE			0
-#define PIE80211_RSSI_OFFSET	100
 
 #endif

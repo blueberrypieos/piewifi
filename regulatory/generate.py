@@ -3,6 +3,8 @@
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 #
 # usage: generate.py DB OUTPUT [--license FILE] [--manifest FILE]
+# Channels 52 to 144 are left out in every country, also where the data names
+# no radar detection for them.
 
 import argparse
 from dataclasses import dataclass
@@ -16,17 +18,26 @@ import sys
 
 NUMBER = r"-?[0-9]+(?:\.[0-9]+)?"
 COUNTRY = re.compile(r"country ([A-Z]{2}|00):(?: DFS-[A-Z]+)?")
-WMM = re.compile(r"wmmrule [A-Z0-9_]+:")
+WMM = re.compile(r"wmmrule ([A-Z0-9_]+):")
 RULE = re.compile(
     rf"\(({NUMBER})\s*-\s*({NUMBER})\s*@\s*({NUMBER})\),\s*"
     rf"\(({NUMBER})\s*(mW|dBm)?\)(.*)"
 )
 FREQUENCIES = tuple(2412 + 5 * i for i in range(13)) + tuple(
     5000 + 5 * ch
-    for ch in tuple(range(36, 65, 4))
-    + tuple(range(100, 145, 4))
-    + tuple(range(149, 166, 4))
+    for ch in tuple(range(36, 49, 4)) + tuple(range(149, 166, 4))
 )
+# A country's channels are those for use indoors.
+HARMLESS = ("AUTO-BW", "NO-OUTDOOR")
+# The limits for stations that rtw88_edca() keeps on 5 GHz.
+WMM_KEPT = {
+    "ETSI": [
+        "vo_c: cw_min=3, cw_max=7, aifsn=2, cot=2",
+        "vi_c: cw_min=7, cw_max=15, aifsn=2, cot=4",
+        "be_c: cw_min=15, cw_max=1023, aifsn=3, cot=6",
+        "bk_c: cw_min=15, cw_max=1023, aifsn=7, cot=6",
+    ],
+}
 
 
 @dataclass(frozen=True)
@@ -65,6 +76,7 @@ def parse(text):
     countries = {}
     current = None
     in_wmm = False
+    wmm = {}
     for lineno, original in enumerate(text.splitlines(), 1):
         line = original.partition("#")[0].strip()
         if not line:
@@ -78,11 +90,15 @@ def parse(text):
                 current = countries[code] = []
                 in_wmm = False
                 continue
-            if WMM.fullmatch(line):
+            wmm_name = WMM.fullmatch(line)
+            if wmm_name:
                 current = None
                 in_wmm = True
+                stations = wmm[wmm_name.group(1)] = []
                 continue
             if in_wmm and original[:1].isspace() and "=" in line:
+                if "_c:" in line:
+                    stations.append(line)
                 continue
             match = RULE.fullmatch(line)
             if match is None or current is None:
@@ -99,8 +115,12 @@ def parse(text):
                     raise ValueError("empty regulatory restriction")
             else:
                 flags = []
+            harmless = set(HARMLESS)
+            if low >= 5000000:
+                harmless.update("wmmrule=" + name for name, limits in WMM_KEPT.items()
+                                if wmm.get(name) == limits)
             current.append(Rule(low, high, bandwidth, power_mbm(eirp, unit),
-                                any(flag != "AUTO-BW" for flag in flags)))
+                                any(flag not in harmless for flag in flags)))
         except (ValueError, InvalidOperation) as error:
             raise ValueError(f"line {lineno}: {error}") from error
     if not countries:

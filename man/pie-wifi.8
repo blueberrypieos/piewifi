@@ -62,7 +62,7 @@ It never stores the passphrase.
 The commands are:
 .Bl -tag -width indent
 .It Cm scan
-Scan, wait four seconds, then list the networks in range, one per line.
+Scan, wait six seconds, then list the networks in range, one per line.
 A line holds the BSSID, the channel, the signal, the security and the
 SSID, separated by tabs.
 The scan is passive: the chip listens for the networks' beacons.
@@ -111,10 +111,11 @@ PIEbwfm reports
 for both lines because its firmware manages aggregation itself.
 A hardware timeout, a driver failure, and missing or old WiFi data files
 are also reported as problems.
-When the driver has recovered a dead link, a
+When the driver has left a dead link to join again, a
 .Li recoveries
-line shows how often, how long ago the last one was, and its reason.
-PIErtw8733bu reports recoveries.
+line shows how often, how long ago the last time was, and the reason.
+It also counts attempts that did not bring the link back.
+PIErtw88, PIErtw8733bu and PIEqwx report them.
 .It Cm country Ar code
 Store the regulatory country, two capital letters, and give it to the
 kernel.
@@ -123,6 +124,9 @@ PIE sets no country.
 Set the country the device is used in, and set it again after moving to
 another one.
 It decides the channels and the transmit power.
+The RTL8821CS and RTL8733BU drivers use the country's channels for
+indoors.
+Some countries do not allow all of them outdoors, often channels 36 to 48.
 .Pp
 Without a stored country, the RTL8821CS and RTL8733BU drivers use only
 what is allowed worldwide: channels 1 to 11 of the 2.4 GHz band for
